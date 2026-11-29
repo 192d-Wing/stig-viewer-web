@@ -2098,12 +2098,34 @@ fn hook_form_error(form: &HookForm) -> Option<&'static str> {
     None
 }
 
-/// Sends the create or update request for the webhook form.
+/// Sends the create or update request for the webhook form. The client-side
+/// signing pre-check runs first and fails without a request; it is a
+/// convenience only, and the server makes the final decision.
 async fn save_hook(form: &HookForm) -> Result<(), String> {
+    if let Some(msg) = hook_form_error(form) {
+        return Err(msg.to_string());
+    }
     let (path, method, body) = hook_request(form);
     api_json::<Value, _>(&path, method, Some(&body))
         .await
         .map(|_| ())
+}
+
+/// The webhook table's "Signing" cell: signed/unsigned, plus a "V3 only" badge.
+fn signing_badges(w: &Webhook) -> Html {
+    let (color, label) = if w.signed {
+        ("green", "Signed")
+    } else {
+        ("grey", "Unsigned")
+    };
+    html! {
+        <>
+        <Badge {color} testid={format!("webhook-signed-{}", w.id)}>{label}</Badge>
+        if w.signature_versions.as_deref() == Some("v3") {
+            <Badge color="blue" testid={format!("webhook-sigver-{}", w.id)}>{"V3 only"}</Badge>
+        }
+        </>
+    }
 }
 
 #[function_component]
@@ -2140,11 +2162,6 @@ fn WebhooksSection(props: &SectionProps) -> Html {
         );
         Callback::from(move |_: MouseEvent| {
             let Some(form) = (*modal).clone() else { return };
-            // Client-side pre-check only; the server makes the final decision.
-            if let Some(msg) = hook_form_error(&form) {
-                error.set(Some(msg.to_string()));
-                return;
-            }
             let console = console.clone();
             let (modal, submitting, error) = (modal.clone(), submitting.clone(), error.clone());
             spawn_local(async move {
@@ -2299,18 +2316,7 @@ fn WebhooksSection(props: &SectionProps) -> Html {
                 <Badge color={flavor_badge(&flavor)} testid={format!("webhook-flavor-{}", w.id)}>{flavor}</Badge>
             }
         }),
-        Column::new("signed", "Signing", |w: &Webhook| {
-            html! {
-                <>
-                <Badge color={if w.signed { "green" } else { "grey" }} testid={format!("webhook-signed-{}", w.id)}>
-                    {if w.signed { "Signed" } else { "Unsigned" }}
-                </Badge>
-                if w.signature_versions.as_deref() == Some("v3") {
-                    <Badge color="blue" testid={format!("webhook-sigver-{}", w.id)}>{"V3 only"}</Badge>
-                }
-                </>
-            }
-        }),
+        Column::new("signed", "Signing", signing_badges),
         Column::new("enabled", "Enabled", move |w: &Webhook| {
             let id = w.id.clone();
             let on_change = toggle_enabled.reform(move |next: bool| (id.clone(), next));
