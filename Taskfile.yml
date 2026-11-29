@@ -160,6 +160,13 @@ tasks:
     cmds:
       - CRYPTO={{.CRYPTO}} scripts/smoke-prod-image.sh
 
+  test:db-tls:
+    desc: Check Postgres TLS with client-certificate auth against a throwaway server (CRYPTO=non-fips|fips; port 25432)
+    vars:
+      CRYPTO: '{{.CRYPTO | default "non-fips"}}'
+    cmds:
+      - CRYPTO={{.CRYPTO}} scripts/pg-tls-check.sh
+
   verify:split-role:
     desc: Verify the split-role stack on a fresh and an upgraded volume (throwaway compose project and ports, never the dev stack)
     cmds:

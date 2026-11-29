@@ -12,7 +12,9 @@
 //! in `STIG_FIPS_PENDING_ALGS` (`FipsPolicy::require`); no validation of it is
 //! claimed. OIDC ID-token verification and state/nonce (openidconnect,
 //! RustCrypto) and Postgres SCRAM do not run in the module; see
-//! [`OUTSIDE_MODULE`].
+//! [`OUTSIDE_MODULE`]. The Postgres TLS transport does run in the module
+//! (sqlx on rustls/AWS-LC); `postgres-scram` applies only when the server asks
+//! for password authentication, which client-certificate auth avoids.
 //!
 //! `STIG_REQUIRE_FIPS` makes a non-`fips` build refuse to start. One
 //! `system.fips_policy` audit event is written at server startup.
@@ -35,6 +37,8 @@ pub const REQUIRE_FIPS_ENV: &str = "STIG_REQUIRE_FIPS";
 pub const POLICY_ACTION: &str = "system.fips_policy";
 
 /// Crypto that still runs outside the FIPS module even in a `fips` build.
+/// `postgres-scram` only applies when the server asks for password auth;
+/// client-certificate auth (`docs/deployment.md`) avoids it.
 pub const OUTSIDE_MODULE: [&str; 3] =
     ["oidc-id-token-verify", "oidc-state-nonce", "postgres-scram"];
 
@@ -286,7 +290,7 @@ pub fn startup_guard() -> Result<FipsStartup> {
         );
         tracing::warn!(
             outside_module = ?OUTSIDE_MODULE,
-            "OIDC ID-token verification and state/nonce, and Postgres SCRAM do not use the FIPS module; this is not a compliance claim"
+            "OIDC ID-token verification and state/nonce, and Postgres SCRAM (only if the server asks for a password) do not use the FIPS module; this is not a compliance claim"
         );
     } else {
         tracing::info!(require_fips = false, "FIPS mode: not compiled in");

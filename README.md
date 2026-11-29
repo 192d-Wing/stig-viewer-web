@@ -633,7 +633,8 @@ backend, and the build refuses to start unless its TLS client configuration
 reports FIPS). Still outside it: OIDC
 ID-token verification and state/nonce/PKCE generation (RustCrypto, via
 `openidconnect`; the audit token `oidc-state-nonce` covers OIDC state, nonce
-and PKCE verifier generation) and Postgres SCRAM (`sqlx`). The in-module
+and PKCE verifier generation) and Postgres SCRAM (`sqlx`; used only when the server asks for password
+auth, and the Postgres TLS transport itself runs in the module). The in-module
 primitives are classical except the optional ML-DSA-87 signature: FIPS mode is
 not a CNSA 2.0 claim. AWS-LC-FIPS 4.x is in process
 with CMVP and no certificate is confirmed, so the whole module is pending

@@ -20,8 +20,9 @@ below are generic, use `podman`, and use placeholders only.
   `STIG_REQUIRE_FIPS=1`. That runs the application's own Ed25519, HMAC,
   SHA-2, SAML RSA verification and session RNG inside the AWS-LC FIPS module
   (pending CMVP; no certificate), and outbound TLS (webhooks, OIDC, DISA
-  sync, SMTP STARTTLS). OIDC ID-token verification and state/nonce, and
-  Postgres SCRAM stay outside it. A FIPS build offers only classical
+  sync, SMTP STARTTLS, and the Postgres connection). OIDC ID-token
+  verification and state/nonce, and Postgres SCRAM (only if the server asks
+  for a password) stay outside it. A FIPS build offers only classical
   (P-384, P-256) outbound TLS key exchange unless
   `STIG_FIPS_PENDING_ALGS=X25519MLKEM768,ML-KEM-1024` is set; set it to get
   the hybrid and `ML-KEM-1024` groups (pending validation). The in-module algorithms
@@ -72,6 +73,67 @@ below are generic, use `podman`, and use placeholders only.
   and load is recorded in `audit_restore_log`.
 - Residual: the app role can still prune rows older than the floor and restore
   inside an open window. See README "Database guard on the audit tables".
+
+### Database TLS and client-certificate auth
+
+The backend uses sqlx with rustls on AWS-LC (the FIPS module in a `fips`
+build). TLS is configured only through the connection URLs and the standard
+libpq variables; there are no new settings. A URL parameter overrides the
+variable, so `DATABASE_URL` and `DATABASE_MIGRATION_URL` can carry different
+client certificates, one per role.
+
+| URL parameter | Environment fallback | Meaning |
+|---|---|---|
+| `sslmode` | `PGSSLMODE` | must be `verify-full` for any of the rest |
+| `sslrootcert` | `PGSSLROOTCERT` | CA that signed the server certificate |
+| `sslcert` | `PGSSLCERT` | client certificate (PEM) |
+| `sslkey` | `PGSSLKEY` | client private key (PEM) |
+
+```text
+DATABASE_URL=postgres://stig_app@db.example.mil/stig_viewer?sslmode=verify-full&sslrootcert=/run/secrets/db-ca.pem&sslcert=/run/secrets/app.crt&sslkey=/run/secrets/app.key
+DATABASE_MIGRATION_URL=postgres://stig_owner@db.example.mil/stig_viewer?sslmode=verify-full&sslrootcert=/run/secrets/db-ca.pem&sslcert=/run/secrets/owner.crt&sslkey=/run/secrets/owner.key
+```
+
+- URL values are file paths. The `PGSSL*` variables also accept inline PEM,
+  which suits `podman run --secret NAME,type=env,target=PGSSLKEY`. Mount key
+  files as secrets (`--secret NAME,type=mount`). The key must be unencrypted
+  PKCS#8, PKCS#1 or SEC1: there is no `sslpassword`.
+- The backend refuses to start on an unsafe combination: a certificate or
+  root without `verify-full`, a certificate without a key (or the reverse),
+  `verify-full` without `sslrootcert`, a mistyped `PGSSLMODE`, and
+  `verify-ca` always. sqlx adds `sslrootcert` to the public Mozilla roots, so
+  `verify-ca` would accept any publicly issued certificate; `verify-full`
+  still trusts a public CA that mis-issues a certificate for the database
+  host name (known limitation).
+- Server side: `pg_hba.conf` `hostssl ... cert`, the certificate CN equal to
+  the role name (or mapped through `pg_ident`), and no passwords on the
+  roles, so SCRAM cannot be used. The SAN must contain the host name the URL
+  uses.
+- The default `sslmode` is `prefer`: with TLS now compiled in, the backend
+  upgrades opportunistically without verifying the server. Use
+  `sslmode=disable` to opt out, or `verify-full` to authenticate the server.
+  A server that offers only X25519 or ChaCha20, or TLS 1.2 without extended
+  master secret, fails to connect from a FIPS build.
+- FIPS and CNSA: sqlx builds its own provider (`aws_lc_rs::default_provider()`),
+  so `STIG_FIPS_PENDING_ALGS` and the outbound group list do not apply to the
+  database connection. A FIPS build offers `secp256r1`, `secp384r1`,
+  `X25519MLKEM768` in that order, with AES-128-GCM and TLS 1.2 still enabled,
+  and refuses to start if that provider is not FIPS. The client cannot enforce
+  CNSA parameters, so pin them on the server (PostgreSQL 18):
+  `ssl_min_protocol_version=TLSv1.3`, `ssl_groups=secp384r1`,
+  `ssl_tls13_ciphers=TLS_AES_256_GCM_SHA384`.
+- Post-quantum: the `X25519MLKEM768` hybrid is negotiated only if the
+  server's OpenSSL supports it (3.5 or later); otherwise the link falls back
+  to classical ECDHE. In a FIPS build the database link offers
+  `X25519MLKEM768` regardless of `STIG_FIPS_PENDING_ALGS`, unlike outbound
+  HTTP, because sqlx uses rustls' default provider. The database group list
+  follows sqlx/rustls `default_provider()`, so `SecP384r1MLKEM1024` waits on
+  rustls (#220 item 2); the pinned-groups test flags the change when it
+  happens.
+- When the TLS parameters must be controlled on the client side, terminate
+  TLS in a proxy you configure instead.
+- `scripts/pg-tls-check.sh` (`task test:db-tls`) exercises all of this
+  against a throwaway server with generated certificates.
 
 ## 3. STIG data volume
 

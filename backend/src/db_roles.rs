@@ -210,8 +210,8 @@ pub async fn migrate_as_owner(
         bail!("refusing to grant test-only audit privileges in production");
     }
     let app_role = app_role_from_url(app_database_url)?;
-    let owner_opts = PgConnectOptions::from_str(owner_url)
-        .map_err(|_| anyhow::anyhow!("DATABASE_MIGRATION_URL is not a valid PostgreSQL URL"))?;
+    let owner_opts = crate::db::connect_options(owner_url)
+        .map_err(|e| e.context("DATABASE_MIGRATION_URL is not usable"))?;
     migrate_with(owner_opts, &app_role, step).await
 }
 
@@ -1429,6 +1429,26 @@ mod tests {
         assert!(migrate_preconditions(&prod_header, Some("u")).is_err());
         let prod = TestHooks::from_vars(Some("production"), None, None);
         assert_eq!(migrate_preconditions(&prod, Some("u")).unwrap(), "u");
+    }
+
+    #[tokio::test]
+    async fn migrate_as_owner_refuses_unsafe_tls_settings_before_connecting() {
+        // Port 1 is closed: a refusal naming the TLS rule proves no connect.
+        for url in [
+            "postgres://o@127.0.0.1:1/d?sslmode=verify-ca&sslrootcert=/r",
+            "postgres://o@127.0.0.1:1/d?sslmode=require&sslcert=/c&sslkey=/k",
+            "postgres://o@127.0.0.1:1/d?sslmode=verify-full&sslrootcert=/r&sslmode=disable",
+        ] {
+            let err = migrate_as_owner(url, "postgres://a@127.0.0.1:1/d", &step(false))
+                .await
+                .unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("DATABASE_MIGRATION_URL is not usable"),
+                "{msg}"
+            );
+            assert!(!msg.contains("/r") && !msg.contains("/c"), "{msg}");
+        }
     }
 
     #[tokio::test]

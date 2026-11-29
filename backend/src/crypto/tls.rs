@@ -13,6 +13,12 @@
 //! validation and offered only when listed in `STIG_FIPS_PENDING_ALGS`
 //! ([`crate::fips::FipsPolicy`]). TLS 1.2 stays enabled for legacy peers.
 //!
+//! The PostgreSQL connection is the exception: sqlx builds its own provider
+//! from rustls' `aws_lc_rs::default_provider()` (sqlx-core `tls_rustls.rs`),
+//! not the group list above. In a `fips` build that provider is FIPS-filtered
+//! and [`install`] checks it ([`db_provider`]), but `STIG_FIPS_PENDING_ALGS`
+//! does not apply to it.
+//!
 //! Outbound TLS only: inbound TLS is terminated by a reverse proxy.
 
 use std::sync::Arc;
@@ -68,6 +74,12 @@ pub fn provider(pq: PqOffer) -> CryptoProvider {
     }
 }
 
+/// The provider sqlx uses for the database connection. Must mirror sqlx-core
+/// 0.8.6 `src/net/tls/tls_rustls.rs:99` (`aws_lc_rs::default_provider()`).
+pub fn db_provider() -> CryptoProvider {
+    lc::default_provider()
+}
+
 fn group_names(p: &CryptoProvider) -> Vec<String> {
     p.kx_groups
         .iter()
@@ -111,12 +123,17 @@ pub fn install(policy: &FipsPolicy) -> Result<()> {
     let provider = provider(PqOffer::for_policy(policy));
     if fips::compiled() {
         check_client_fips(&provider)?;
+        check_client_fips(&db_provider())?;
     }
     let groups = group_names(&provider);
     if let Err(existing) = provider.clone().install_default() {
         reconcile_existing(&provider, &existing)?;
     }
-    tracing::info!(kx_groups = ?groups, "outbound TLS key-exchange groups");
+    tracing::info!(
+        kx_groups = ?groups,
+        db_kx_groups = ?group_names(&db_provider()),
+        "outbound TLS key-exchange groups"
+    );
     Ok(())
 }
 
@@ -219,6 +236,41 @@ mod tests {
         // Not enforced (non-FIPS build): everything is offered.
         let open = FipsPolicy::from_vars(false, None).unwrap();
         assert_eq!(PqOffer::for_policy(&open), ALL);
+    }
+
+    #[test]
+    fn db_provider_fips_flag_matches_the_build() {
+        assert_eq!(db_provider().fips(), fips::compiled());
+        assert_eq!(check_client_fips(&db_provider()).is_ok(), fips::compiled());
+        if fips::compiled() {
+            assert!(db_provider().cipher_suites.iter().all(|s| s.fips()));
+        }
+    }
+
+    /// `db_provider()` mirrors sqlx-core's provider choice; a new sqlx-core can
+    /// change it silently, so a changed lock entry must be reviewed.
+    #[test]
+    fn db_provider_mirrors_the_locked_sqlx_core() {
+        let lock = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.lock"))
+            .expect("read Cargo.lock");
+        let ok = lock
+            .split("[[package]]")
+            .any(|p| p.contains("name = \"sqlx-core\"") && p.contains("version = \"0.8.6\""));
+        assert!(
+            ok,
+            "sqlx-core is no longer 0.8.6: re-check its tls_rustls.rs provider selection, \
+             then update db_provider() and db_provider_groups_are_pinned"
+        );
+    }
+
+    #[test]
+    fn db_provider_groups_are_pinned() {
+        let expect: &[&str] = if fips::compiled() {
+            &["secp256r1", "secp384r1", "X25519MLKEM768"]
+        } else {
+            &["X25519", "secp256r1", "secp384r1", "X25519MLKEM768"]
+        };
+        assert_eq!(group_names(&db_provider()), expect);
     }
 
     #[test]

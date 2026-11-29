@@ -31,7 +31,9 @@ serde_json         = "1"
 toml               = "0.8"
 quick-xml          = "0.42"
 zip                = { version = "9.6", default-features = false, features = ["deflate-flate2", "deflate64", "time"] }  # deflate-flate2 (not deflate) so the deflate engine stays miniz_oxide; it takes its backend from the flate2 = "1" below
-sqlx               = { version = "0.8", features = ["runtime-tokio", "postgres", "chrono", "migrate"] }
+# sqlx builds its own rustls provider from aws_lc_rs::default_provider(), which the `fips`
+# feature filters to FIPS algorithms; crypto::tls checks it at startup.
+sqlx               = { version = "0.8", features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "chrono", "migrate"] }
 chrono             = { version = "0.4", features = ["serde"] }
 tracing            = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
