@@ -221,4 +221,95 @@ test.describe("Webhook HMAC payload signing", () => {
       await capture.close();
     }
   });
+  test("V3-only webhook sends only the timestamp and V3 headers and enforces a 48-byte secret", async ({
+    request,
+  }) => {
+    const capture = await startCaptureServer();
+    try {
+      await ensureUser(request, "alice");
+      await setUserRole("alice", "admin");
+      const headers = { "X-User-Id": "alice", "Content-Type": "application/json" };
+      const longSecret = crypto.randomBytes(48).toString("base64"); // 64 bytes
+      const shortSecret = crypto.randomBytes(8).toString("hex"); // 16 bytes
+
+      const create = (data) =>
+        request.post(`${BACKEND}/api/webhooks`, {
+          headers,
+          data: { name: "v3-only", url: capture.url, kinds: ["assigned"], ...data },
+        });
+
+      // 400s: short secret, no secret.
+      for (const secret of [shortSecret, undefined]) {
+        const res = await create({ secret, signatureVersions: "v3" });
+        expect(res.status()).toBe(400);
+        const text = await res.text();
+        expect(text).toContain("48 bytes");
+        if (secret) expect(text).not.toContain(secret);
+      }
+      const bogus = await create({ secret: longSecret, signatureVersions: "v2" });
+      expect(bogus.status()).toBe(400);
+      expect(await bogus.text()).not.toContain(longSecret);
+
+      const hook = await create({ secret: longSecret, signatureVersions: "v3" }).then(
+        (r) => {
+          expect(r.status()).toBe(201);
+          return r.json();
+        },
+      );
+      expect(hook.signatureVersions).toBe("v3");
+
+      const fire = async (n) => {
+        const res = await request.post(`${BACKEND}/api/webhooks/${hook.id}/test`, {
+          headers: { "X-User-Id": "alice" },
+        });
+        expect([200, 202, 204]).toContain(res.status());
+        await waitForCaptures(capture.captures, n);
+        return capture.captures[n - 1];
+      };
+
+      const first = await fire(1);
+      expect(first.headers["x-webhook-signature"]).toBeUndefined();
+      expect(first.headers["x-webhook-signature-v2"]).toBeUndefined();
+      const ts = first.headers["x-webhook-timestamp"];
+      expect(ts).toMatch(/^[1-9][0-9]*$/);
+      expect(first.headers["x-webhook-signature-v3"]).toBe(
+        "sha384=" +
+          crypto
+            .createHmac("sha384", longSecret)
+            .update(ts + "." + first.body)
+            .digest("hex"),
+      );
+
+      const patch = (data) =>
+        request.patch(`${BACKEND}/api/webhooks/${hook.id}`, { headers, data });
+      // Cannot shorten or clear the secret while V3-only.
+      for (const secret of [shortSecret, ""]) {
+        const res = await patch({ secret });
+        expect(res.status()).toBe(400);
+        const text = await res.text();
+        expect(text).toContain("48 bytes");
+        expect(text).not.toContain(longSecret);
+        if (secret) expect(text).not.toContain(secret);
+      }
+
+      // Back to `all`: all three headers return.
+      const back = await patch({ signatureVersions: "all" });
+      expect(back.status()).toBe(200);
+      const second = await fire(2);
+      expect(second.headers["x-webhook-signature"]).toMatch(/^sha256=/);
+      expect(second.headers["x-webhook-signature-v2"]).toMatch(/^sha384=/);
+      expect(second.headers["x-webhook-signature-v3"]).toMatch(/^sha384=/);
+
+      // Switching to V3 only with a short stored secret is refused.
+      const short = await patch({ secret: shortSecret });
+      expect(short.status()).toBe(200);
+      const sw = await patch({ signatureVersions: "v3" });
+      expect(sw.status()).toBe(400);
+      const swText = await sw.text();
+      expect(swText).toContain("48 bytes");
+      expect(swText).not.toContain(shortSecret);
+    } finally {
+      await capture.close();
+    }
+  });
 });

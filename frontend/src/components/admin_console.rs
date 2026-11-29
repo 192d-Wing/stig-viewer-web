@@ -53,6 +53,17 @@ const FLAVOR_OPTIONS: OptionTable = &[
     ("Generic", "generic"),
 ];
 
+// Signature profile a webhook sends. Keep in sync with
+// ALLOWED_SIGNATURE_VERSIONS in backend/src/api/webhooks.rs.
+const SIGNATURE_VERSION_OPTIONS: OptionTable = &[
+    ("All versions (V1 + V2 + V3)", "all"),
+    ("V3 only (CNSA 2.0)", "v3"),
+];
+
+/// Minimum secret length (UTF-8 bytes) for a V3-only webhook; the server
+/// enforces the same rule.
+const V3_ONLY_MIN_SECRET_BYTES: usize = 48;
+
 // ABAC effect/level enumerations. Mirror the validation in
 // backend/src/api/abac.rs — anything outside these sets is rejected
 // with 400 by the create/update handlers.
@@ -237,6 +248,7 @@ struct Webhook {
     kinds: Option<Vec<String>>,
     enabled: bool,
     flavor: Option<String>,
+    signature_versions: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Default, Deserialize)]
@@ -1971,6 +1983,8 @@ struct HookForm {
     clear_secret: bool,
     kinds: Vec<String>,
     flavor: String,
+    /// `all` or `v3`.
+    signature_versions: String,
     enabled: bool,
 }
 
@@ -1985,6 +1999,7 @@ impl Default for HookForm {
             clear_secret: false,
             kinds: vec!["assigned".into()],
             flavor: "slack".into(),
+            signature_versions: "all".into(),
             enabled: true,
         }
     }
@@ -2001,6 +2016,7 @@ impl HookForm {
             clear_secret: false,
             kinds: w.kinds.clone().unwrap_or_else(|| vec!["assigned".into()]),
             flavor: w.flavor.clone().unwrap_or_else(|| "slack".into()),
+            signature_versions: w.signature_versions.clone().unwrap_or_else(|| "all".into()),
             enabled: w.enabled,
         }
     }
@@ -2050,6 +2066,7 @@ fn hook_request(form: &HookForm) -> (String, &'static str, Value) {
         "url": form.url,
         "kinds": form.kinds,
         "flavor": form.flavor,
+        "signatureVersions": form.signature_versions,
     });
     let Some(id) = &form.id else {
         body["secret"] = json!(form.secret);
@@ -2062,6 +2079,23 @@ fn hook_request(form: &HookForm) -> (String, &'static str, Value) {
         body["secret"] = json!(form.secret);
     }
     (format!("/api/webhooks/{id}"), "PATCH", body)
+}
+
+/// Client-side check for what the form can know before sending. The server
+/// still decides (a blank secret on edit is checked against the stored one).
+fn hook_form_error(form: &HookForm) -> Option<&'static str> {
+    if form.signature_versions != "v3" {
+        return None;
+    }
+    if form.clear_secret {
+        return Some("V3-only signing requires a secret; clear the secret only with All versions.");
+    }
+    let too_short = form.secret.len() < V3_ONLY_MIN_SECRET_BYTES;
+    let must_check = form.id.is_none() || !form.secret.is_empty();
+    if must_check && too_short {
+        return Some("V3-only signing requires a secret of at least 48 bytes (UTF-8 byte length).");
+    }
+    None
 }
 
 #[function_component]
@@ -2103,6 +2137,11 @@ fn WebhooksSection(props: &SectionProps) -> Html {
             spawn_local(async move {
                 submitting.set(true);
                 error.set(None);
+                if let Some(msg) = hook_form_error(&form) {
+                    error.set(Some(msg.to_string()));
+                    submitting.set(false);
+                    return;
+                }
                 let (path, method, body) = hook_request(&form);
                 match api_json::<Value, _>(&path, method, Some(&body)).await {
                     Ok(_) => {
@@ -2255,9 +2294,14 @@ fn WebhooksSection(props: &SectionProps) -> Html {
         }),
         Column::new("signed", "Signing", |w: &Webhook| {
             html! {
+                <>
                 <Badge color={if w.signed { "green" } else { "grey" }} testid={format!("webhook-signed-{}", w.id)}>
                     {if w.signed { "Signed" } else { "Unsigned" }}
                 </Badge>
+                if w.signature_versions.as_deref() == Some("v3") {
+                    <Badge color="blue" testid={format!("webhook-sigver-{}", w.id)}>{"V3 only"}</Badge>
+                }
+                </>
             }
         }),
         Column::new("enabled", "Enabled", move |w: &Webhook| {
@@ -2316,6 +2360,10 @@ fn WebhooksSection(props: &SectionProps) -> Html {
         .as_ref()
         .map(|f| f.flavor.clone())
         .unwrap_or_else(|| "slack".into());
+    let signature_versions = form
+        .as_ref()
+        .map(|f| f.signature_versions.clone())
+        .unwrap_or_else(|| "all".into());
 
     let deliveries_name = deliveries
         .as_ref()
@@ -2422,6 +2470,12 @@ fn WebhooksSection(props: &SectionProps) -> Html {
                         <Select testid="webhook-flavor-select" selected={pick(FLAVOR_OPTIONS, &flavor)}
                                 on_change={edit(|f, v| f.flavor = v).reform(|o: SelectOption| o.value.to_string())}
                                 options={select_options(FLAVOR_OPTIONS)} />
+                    </FormField>
+                    <FormField label="Signature versions"
+                               description="All versions sends X-Webhook-Signature (V1), X-Webhook-Signature-V2 and the timestamped X-Webhook-Signature-V3. V3 only drops the V1 and V2 headers, which can be replayed, and sends only X-Webhook-Timestamp and X-Webhook-Signature-V3. V3 only requires a secret of at least 48 bytes. The check measures length, not entropy, so use a random secret, e.g. openssl rand -base64 48. Switch only after every receiver verifies V3.">
+                        <Select testid="webhook-signature-versions-select" selected={pick(SIGNATURE_VERSION_OPTIONS, &signature_versions)}
+                                on_change={edit(|f, v| f.signature_versions = v).reform(|o: SelectOption| o.value.to_string())}
+                                options={select_options(SIGNATURE_VERSION_OPTIONS)} />
                     </FormField>
                     if let Some(e) = &*hook_error {
                         <Alert kind="error">{e.clone()}</Alert>
@@ -3084,5 +3138,76 @@ mod hook_request_tests {
             ..edit_form()
         };
         assert_eq!(hook_request(&clear).2["secret"], json!(""));
+    }
+
+    /// Generated secret of exactly `n` bytes (no literal in source, S2068).
+    fn sample_len(tag: char, n: usize) -> String {
+        tag.to_string().repeat(n)
+    }
+
+    #[test]
+    fn requests_carry_signature_versions_defaulting_to_all() {
+        let create = hook_request(&HookForm::default()).2;
+        assert_eq!(create["signatureVersions"], json!("all"));
+        let edit = hook_request(&edit_form()).2;
+        assert_eq!(edit["signatureVersions"], json!("all"));
+        let v3 = HookForm {
+            signature_versions: "v3".into(),
+            ..edit_form()
+        };
+        assert_eq!(hook_request(&v3).2["signatureVersions"], json!("v3"));
+    }
+
+    #[test]
+    fn editing_copies_signature_versions_and_falls_back_to_all() {
+        let mut w = Webhook::default();
+        assert_eq!(HookForm::editing(&w).signature_versions, "all");
+        w.signature_versions = Some("v3".into());
+        assert_eq!(HookForm::editing(&w).signature_versions, "v3");
+    }
+
+    #[test]
+    fn hook_form_error_checks_what_the_client_can_know() {
+        let v3 = |form: HookForm| HookForm {
+            signature_versions: "v3".into(),
+            ..form
+        };
+        // Create.
+        let create = |secret: String| {
+            v3(HookForm {
+                secret,
+                ..HookForm::default()
+            })
+        };
+        assert!(hook_form_error(&create(String::new())).is_some());
+        assert!(hook_form_error(&create(sample_len('a', 47))).is_some());
+        assert!(hook_form_error(&create(sample_len('a', 48))).is_none());
+        // 15 three-byte chars + 2 ASCII = 47 bytes, 17 chars.
+        let mixed = format!("{}ab", "\u{4e16}".repeat(15));
+        assert!(hook_form_error(&create(mixed)).is_some());
+        assert!(hook_form_error(&create("\u{4e16}".repeat(16))).is_none());
+        // Edit: blank secret goes to the server; a new short one does not.
+        assert!(hook_form_error(&v3(edit_form())).is_none());
+        let rotate = |secret: String| {
+            v3(HookForm {
+                secret,
+                ..edit_form()
+            })
+        };
+        assert!(hook_form_error(&rotate(sample_len('b', 47))).is_some());
+        assert!(hook_form_error(&rotate(sample_len('b', 48))).is_none());
+        let clear = v3(HookForm {
+            clear_secret: true,
+            ..edit_form()
+        });
+        assert!(hook_form_error(&clear).is_some());
+        // `all` mode never blocks.
+        let all = HookForm {
+            clear_secret: true,
+            secret: sample_len('c', 3),
+            ..edit_form()
+        };
+        assert!(hook_form_error(&all).is_none());
+        assert!(hook_form_error(&HookForm::default()).is_none());
     }
 }

@@ -67,6 +67,7 @@ test.describe("Outbound webhooks", () => {
     expect(created.id).toBeTruthy();
     expect(created.kinds).toEqual(["assigned"]);
     expect(created.enabled).toBe(true);
+    expect(created.signatureVersions).toBe("all");
 
     // List returns the freshly-created row.
     const listed = await request
@@ -76,6 +77,7 @@ test.describe("Outbound webhooks", () => {
       .then((r) => r.json());
     expect(listed.length).toBe(1);
     expect(listed[0].name).toBe("Slack #sec");
+    expect(listed[0].signatureVersions).toBe("all");
 
     // PATCH partial update — flip enabled and rename.
     const updated = await request
@@ -162,10 +164,9 @@ test.describe("Outbound webhooks", () => {
     expect(JSON.parse(await cleared.text()).signed).toBe(false);
   });
 
-  async function seedSignedHook(request, name) {
+  async function seedSignedHook(request, name, secret = randomBytes(16).toString("hex")) {
     await ensureUser(request, "alice");
     await setUserRole("alice", "admin");
-    const secret = randomBytes(16).toString("hex");
     const hook = await request
       .post(`${BACKEND}/api/webhooks`, {
         headers: { "X-User-Id": "alice", "Content-Type": "application/json" },
@@ -236,6 +237,48 @@ test.describe("Outbound webhooks", () => {
     expect(await signedNow(request, hook.id)).toBe(true);
   });
 
+  async function pickSignatureVersions(page, option) {
+    await page.getByTestId("webhook-signature-versions-select").click();
+    await page.getByRole("option", { name: option }).click();
+  }
+
+  test("UI: switching a webhook with a 64-byte secret to V3 only shows the badge", async ({
+    page,
+    request,
+  }) => {
+    const hook = await seedSignedHook(
+      request,
+      "Go V3 only",
+      randomBytes(48).toString("base64"),
+    );
+    await openEdit(page, "Go V3 only");
+    await pickSignatureVersions(page, "V3 only (CNSA 2.0)");
+    const patched = page.waitForRequest(isPatch);
+    await page.getByRole("button", { name: "Save" }).click();
+    expect((await patched).postDataJSON().signatureVersions).toBe("v3");
+    await expect(page.getByTestId(`webhook-sigver-${hook.id}`)).toHaveText("V3 only");
+    const listed = await request
+      .get(`${BACKEND}/api/webhooks`, { headers: { "X-User-Id": "alice" } })
+      .then((r) => r.json());
+    expect(listed.find((w) => w.id === hook.id).signatureVersions).toBe("v3");
+  });
+
+  test("UI: switching a webhook with a short stored secret to V3 only shows the server's 400", async ({
+    page,
+    request,
+  }) => {
+    const hook = await seedSignedHook(request, "Too short for V3");
+    await openEdit(page, "Too short for V3");
+    await pickSignatureVersions(page, "V3 only (CNSA 2.0)");
+    await page.getByRole("button", { name: "Save" }).click();
+    await expect(page.getByText(/at least 48 bytes/).first()).toBeVisible();
+    await expect(page.getByTestId(`webhook-sigver-${hook.id}`)).toHaveCount(0);
+    const listed = await request
+      .get(`${BACKEND}/api/webhooks`, { headers: { "X-User-Id": "alice" } })
+      .then((r) => r.json());
+    expect(listed.find((w) => w.id === hook.id).signatureVersions).toBe("all");
+  });
+
   test("API: webhook create, update and delete leave audit rows without the URL or secret", async ({
     request,
   }) => {
@@ -271,6 +314,9 @@ test.describe("Outbound webhooks", () => {
       expect(rows.length).toBe(1);
       expect(rows[0].outcome).toBe("ok");
       expect(rows[0].detail.webhookId).toBe(created.id);
+      if (action !== "webhook.delete") {
+        expect(rows[0].detail.signatureVersions).toBe("all");
+      }
       all.push(...rows);
     }
     expect(all[1].detail.changed).toEqual(["enabled"]);

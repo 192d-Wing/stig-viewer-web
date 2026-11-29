@@ -2,8 +2,8 @@
 //!
 //! ## Payload signing (HMAC-SHA256, HMAC-SHA384 and timestamped V3)
 //!
-//! Every delivery whose `webhooks.secret` is non-empty carries these headers,
-//! keyed by the configured secret:
+//! In `all` mode (the default) every delivery whose `webhooks.secret` is
+//! non-empty carries these headers, keyed by the configured secret:
 //!
 //! - `X-Webhook-Signature: sha256=<hex>`, the lower-case hexadecimal
 //!   HMAC-SHA256 over the raw body. It matches GitHub's webhook convention,
@@ -28,6 +28,16 @@
 //! the send time. Replay protection therefore holds only for receivers that
 //! **require V3 and ignore V1/V2**: an attacker who can strip V3 can
 //! otherwise replay with the body-only headers.
+//!
+//! ### Signature versions
+//!
+//! Each webhook has a `signature_versions` profile: `all` (default; V1, V2
+//! and V3) or `v3` (only `X-Webhook-Timestamp` and `X-Webhook-Signature-V3`).
+//! A `v3` webhook must have a secret of at least 48 bytes, measured as the
+//! UTF-8 byte length of the secret exactly as stored (no trimming or
+//! decoding); create/update return 400 otherwise. The check is on length,
+//! not entropy. A V3-only delivery whose secret is shorter is refused at send
+//! time and recorded with an error; it is never sent unsigned.
 //!
 //! ### V3 wire contract
 //!
@@ -93,6 +103,7 @@
 use axum::{
     extract::{Path, State},
     http::StatusCode,
+    response::{IntoResponse, Response},
     Extension, Json,
 };
 use chrono::{DateTime, Utc};
@@ -209,6 +220,117 @@ const ALLOWED_KINDS: &[&str] = &["assigned", "overdue_digest", "compliance_repor
 ///   webhook-to-DB sinks, etc.).
 const ALLOWED_FLAVORS: &[&str] = &["slack", "teams", "generic"];
 
+/// Minimum secret length, in UTF-8 bytes, for a V3-only webhook. 48 bytes is
+/// the HMAC-SHA-384 output size (CNSA 2.0). The length is of the string as
+/// stored and passed to HMAC (`secret.as_bytes()`); it is not entropy.
+const V3_ONLY_MIN_SECRET_BYTES: usize = 48;
+
+/// Allowed values for the `signature_versions` column.
+///
+/// Must stay in sync with the `webhooks_signature_versions_known` CHECK in
+/// migration 052 and with `SignatureVersions`: a new profile value needs the
+/// constraint, this list and the enum changed in the same change. Until then
+/// an unknown stored value is treated as V3-only.
+///
+/// - `all`: every signature version this server supports (V1, V2, V3).
+/// - `v3`: only `X-Webhook-Timestamp` + `X-Webhook-Signature-V3`.
+const ALLOWED_SIGNATURE_VERSIONS: &[&str] = &["all", "v3"];
+
+/// Which signature headers a webhook sends. Keep in sync with
+/// `ALLOWED_SIGNATURE_VERSIONS` and the `webhooks_signature_versions_known`
+/// CHECK in migration 052; an unknown stored value is treated as V3-only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SignatureVersions {
+    All,
+    V3Only,
+}
+
+impl SignatureVersions {
+    /// Strict parse for request input.
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "all" => Some(Self::All),
+            "v3" => Some(Self::V3Only),
+            _ => None,
+        }
+    }
+
+    /// Lenient parse for stored values: an unknown value (unreachable under
+    /// the DB CHECK) is treated as the strict side.
+    fn from_stored(s: &str) -> Self {
+        Self::parse(s).unwrap_or_else(|| {
+            tracing::warn!("webhook has unknown signature_versions; treating as v3-only");
+            Self::V3Only
+        })
+    }
+}
+
+/// Error for create/update: a status plus an optional plain-text reason.
+/// An empty message renders exactly like the bare status.
+#[derive(Debug, PartialEq)]
+pub struct HookError {
+    pub status: StatusCode,
+    pub message: &'static str,
+}
+
+impl From<StatusCode> for HookError {
+    fn from(status: StatusCode) -> Self {
+        Self {
+            status,
+            message: "",
+        }
+    }
+}
+
+impl IntoResponse for HookError {
+    fn into_response(self) -> Response {
+        if self.message.is_empty() {
+            self.status.into_response()
+        } else {
+            (self.status, self.message).into_response()
+        }
+    }
+}
+
+/// Check the effective signature mode and secret together. Messages never
+/// include the secret or its length.
+fn validate_signing(mode: &str, secret: &str) -> Result<(), HookError> {
+    if !ALLOWED_SIGNATURE_VERSIONS.contains(&mode) {
+        return Err(HookError {
+            status: StatusCode::BAD_REQUEST,
+            message: "signatureVersions must be \"all\" or \"v3\"",
+        });
+    }
+    if SignatureVersions::from_stored(mode) == SignatureVersions::V3Only {
+        if secret.is_empty() {
+            return Err(HookError {
+                status: StatusCode::BAD_REQUEST,
+                message: "V3-only signing requires a secret of at least 48 bytes; this webhook has no secret",
+            });
+        }
+        if secret.len() < V3_ONLY_MIN_SECRET_BYTES {
+            return Err(HookError {
+                status: StatusCode::BAD_REQUEST,
+                message:
+                    "V3-only signing requires a secret of at least 48 bytes (UTF-8 byte length)",
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Send-time guard: a V3-only webhook with a short or empty secret is never
+/// sent (and never sent unsigned).
+fn signing_refusal(w: &WebhookRow) -> Option<&'static str> {
+    if SignatureVersions::from_stored(&w.signature_versions) == SignatureVersions::V3Only
+        && w.secret.len() < V3_ONLY_MIN_SECRET_BYTES
+    {
+        Some("V3-only webhook has no secret of at least 48 bytes; delivery refused")
+    } else {
+        None
+    }
+}
+
 /// Maximum number of overdue findings included in a single digest
 /// payload. Slack incoming webhooks cap attachment size, and operators
 /// only care about the top of the list anyway.
@@ -244,6 +366,7 @@ pub struct WebhookRow {
     pub kinds: Vec<String>,
     pub enabled: bool,
     pub flavor: String,
+    pub signature_versions: String,
     pub created_by: String,
     pub created_at: DateTime<Utc>,
 }
@@ -260,6 +383,7 @@ pub struct WebhookView {
     pub kinds: Vec<String>,
     pub enabled: bool,
     pub flavor: String,
+    pub signature_versions: String,
     pub created_by: String,
     pub created_at: DateTime<Utc>,
 }
@@ -274,6 +398,7 @@ impl From<WebhookRow> for WebhookView {
             kinds: r.kinds,
             enabled: r.enabled,
             flavor: r.flavor,
+            signature_versions: r.signature_versions,
             created_by: r.created_by,
             created_at: r.created_at,
         }
@@ -304,6 +429,8 @@ pub struct CreateRequest {
     pub kinds: Option<Vec<String>>,
     #[serde(default)]
     pub flavor: Option<String>,
+    #[serde(default)]
+    pub signature_versions: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -321,6 +448,8 @@ pub struct UpdateRequest {
     pub enabled: Option<bool>,
     #[serde(default)]
     pub flavor: Option<String>,
+    #[serde(default)]
+    pub signature_versions: Option<String>,
 }
 
 // ── Helpers ────────────────────────────────────────────────────────────────
@@ -352,7 +481,7 @@ pub async fn list_handler(
     ensure_admin(&user)?;
     let rows = sqlx::query_as::<_, WebhookRow>(
         r#"
-        SELECT id, name, url, secret, kinds, enabled, flavor, created_by, created_at
+        SELECT id, name, url, secret, kinds, enabled, flavor, signature_versions, created_by, created_at
           FROM webhooks
          ORDER BY created_at DESC
         "#,
@@ -370,13 +499,13 @@ pub async fn create_handler(
     Extension(user): Extension<AuthUser>,
     Extension(ctx): Extension<RequestCtx>,
     Json(req): Json<CreateRequest>,
-) -> Result<(StatusCode, Json<WebhookView>), StatusCode> {
+) -> Result<(StatusCode, Json<WebhookView>), HookError> {
     ensure_admin(&user)?;
 
     let name = req.name.trim().to_string();
     let url = req.url.trim().to_string();
     if name.is_empty() || url.is_empty() || !valid_url(&url) {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(StatusCode::BAD_REQUEST.into());
     }
 
     let secret = req.secret.unwrap_or_default();
@@ -389,6 +518,8 @@ pub async fn create_handler(
     // pre-flavor behaviour every existing integration relies on.
     let flavor = req.flavor.unwrap_or_else(|| "slack".to_string());
     validate_flavor(&flavor)?;
+    let mode = req.signature_versions.unwrap_or_else(|| "all".to_string());
+    validate_signing(&mode, &secret)?;
 
     let id = crate::crypto::rand::uuid_v4().to_string();
 
@@ -400,9 +531,9 @@ pub async fn create_handler(
         .map_err(audit_tx::failed)?;
     let row = sqlx::query_as::<_, WebhookRow>(
         r#"
-        INSERT INTO webhooks (id, name, url, secret, kinds, enabled, flavor, created_by)
-        VALUES ($1, $2, $3, $4, $5, TRUE, $6, $7)
-        RETURNING id, name, url, secret, kinds, enabled, flavor, created_by, created_at
+        INSERT INTO webhooks (id, name, url, secret, kinds, enabled, flavor, signature_versions, created_by)
+        VALUES ($1, $2, $3, $4, $5, TRUE, $6, $7, $8)
+        RETURNING id, name, url, secret, kinds, enabled, flavor, signature_versions, created_by, created_at
         "#,
     )
     .bind(&id)
@@ -411,6 +542,7 @@ pub async fn create_handler(
     .bind(&secret)
     .bind(&kinds)
     .bind(&flavor)
+    .bind(&mode)
     .bind(&user.id)
     .fetch_one(&mut *tx)
     .await
@@ -423,6 +555,7 @@ pub async fn create_handler(
             "webhookId": row.id,
             "kinds": row.kinds,
             "flavor": row.flavor,
+            "signatureVersions": row.signature_versions,
             "enabled": row.enabled,
             "signed": !row.secret.is_empty(),
         }),
@@ -443,7 +576,7 @@ pub async fn update_handler(
     Extension(ctx): Extension<RequestCtx>,
     Path(id): Path<String>,
     Json(req): Json<UpdateRequest>,
-) -> Result<Json<WebhookView>, StatusCode> {
+) -> Result<Json<WebhookView>, HookError> {
     ensure_admin(&user)?;
 
     // The update and its `webhook.update` row commit together; the existing
@@ -452,7 +585,7 @@ pub async fn update_handler(
         .await
         .map_err(audit_tx::failed)?;
     let existing = sqlx::query_as::<_, WebhookRow>(
-        "SELECT id, name, url, secret, kinds, enabled, flavor, created_by, created_at \
+        "SELECT id, name, url, secret, kinds, enabled, flavor, signature_versions, created_by, created_at \
          FROM webhooks WHERE id = $1 FOR NO KEY UPDATE",
     )
     .bind(&id)
@@ -466,7 +599,7 @@ pub async fn update_handler(
         Some(n) => {
             let n = n.trim().to_string();
             if n.is_empty() {
-                return Err(StatusCode::BAD_REQUEST);
+                return Err(StatusCode::BAD_REQUEST.into());
             }
             n
         }
@@ -476,7 +609,7 @@ pub async fn update_handler(
         Some(u) => {
             let u = u.trim().to_string();
             if u.is_empty() || !valid_url(&u) {
-                return Err(StatusCode::BAD_REQUEST);
+                return Err(StatusCode::BAD_REQUEST.into());
             }
             u
         }
@@ -488,14 +621,19 @@ pub async fn update_handler(
     let enabled = req.enabled.unwrap_or(existing.enabled);
     let flavor = req.flavor.unwrap_or(existing.flavor);
     validate_flavor(&flavor)?;
+    let mode = req
+        .signature_versions
+        .unwrap_or(existing.signature_versions);
+    validate_signing(&mode, &secret)?;
 
     let row = sqlx::query_as::<_, WebhookRow>(
         r#"
         UPDATE webhooks
            SET name = $1, url = $2, secret = $3,
-               kinds = $4, enabled = $5, flavor = $6
-         WHERE id = $7
-        RETURNING id, name, url, secret, kinds, enabled, flavor, created_by, created_at
+               kinds = $4, enabled = $5, flavor = $6,
+               signature_versions = $7
+         WHERE id = $8
+        RETURNING id, name, url, secret, kinds, enabled, flavor, signature_versions, created_by, created_at
         "#,
     )
     .bind(&name)
@@ -504,25 +642,28 @@ pub async fn update_handler(
     .bind(&kinds)
     .bind(enabled)
     .bind(&flavor)
+    .bind(&mode)
     .bind(&id)
     .fetch_one(&mut *tx)
     .await
     .map_err(map_sqlx)?;
 
     let changed = changed_fields(&before, &row);
-    let ev = audit_tx::ok_event(
-        &user,
-        &ctx,
-        "webhook.update",
-        json!({
-            "webhookId": row.id,
-            "changed": changed,
-            "kinds": row.kinds,
-            "flavor": row.flavor,
-            "enabled": row.enabled,
-            "signed": !row.secret.is_empty(),
-        }),
-    );
+    let mut detail = json!({
+        "webhookId": row.id,
+        "changed": changed,
+        "kinds": row.kinds,
+        "flavor": row.flavor,
+        "signatureVersions": row.signature_versions,
+        "enabled": row.enabled,
+        "signed": !row.secret.is_empty(),
+    });
+    // Leaving V3-only re-enables the replayable V1/V2 headers: flag it. The
+    // key is present only when that happened.
+    if before.signature_versions == "v3" && row.signature_versions == "all" {
+        detail["signingDowngrade"] = json!(true);
+    }
+    let ev = audit_tx::ok_event(&user, &ctx, "webhook.update", detail);
     audit_tx::record(&mut tx, &ev)
         .await
         .map_err(audit_tx::failed)?;
@@ -552,6 +693,9 @@ fn changed_fields(before: &WebhookRow, after: &WebhookRow) -> Vec<&'static str> 
     }
     if before.flavor != after.flavor {
         changed.push("flavor");
+    }
+    if before.signature_versions != after.signature_versions {
+        changed.push("signatureVersions");
     }
     changed
 }
@@ -637,7 +781,7 @@ pub async fn test_handler(
     ensure_admin(&user)?;
 
     let webhook = sqlx::query_as::<_, WebhookRow>(
-        "SELECT id, name, url, secret, kinds, enabled, flavor, created_by, created_at \
+        "SELECT id, name, url, secret, kinds, enabled, flavor, signature_versions, created_by, created_at \
          FROM webhooks WHERE id = $1",
     )
     .bind(&id)
@@ -701,17 +845,22 @@ pub struct VerifyRecipe {
     /// The literal HTTP header name receivers should validate. Kept in
     /// the response so a future header rename doesn't silently break
     /// every existing copy/paste recipe out in the wild.
-    #[serde(rename = "headerName")]
-    pub header_name: String,
+    /// Omitted for a V3-only webhook, which does not send it.
+    #[serde(rename = "headerName", skip_serializing_if = "Option::is_none")]
+    pub header_name: Option<String>,
     /// Header carrying the HMAC-SHA384 signature (CNSA 2.0 receivers).
-    #[serde(rename = "headerNameV2")]
-    pub header_name_v2: String,
+    /// Omitted for a V3-only webhook.
+    #[serde(rename = "headerNameV2", skip_serializing_if = "Option::is_none")]
+    pub header_name_v2: Option<String>,
     /// Header carrying the timestamp-bound HMAC-SHA384 (replay-protected).
     #[serde(rename = "headerNameV3")]
     pub header_name_v3: String,
     /// Header carrying the Unix-seconds send time that V3 signs.
     #[serde(rename = "timestampHeaderName")]
     pub timestamp_header_name: String,
+    /// The webhook's signature profile (`all` or `v3`).
+    #[serde(rename = "signatureVersions")]
+    pub signature_versions: String,
     /// Receivers accept |now - timestamp| <= this many seconds.
     #[serde(rename = "toleranceSeconds")]
     pub tolerance_seconds: u64,
@@ -755,6 +904,7 @@ fn build_verify_recipe_at(webhook: &WebhookRow, now_unix: u64) -> VerifyRecipe {
 
     let header_name = SIG_HEADER;
     let header_name_v2 = SIG_HEADER_V2;
+    let mode = SignatureVersions::from_stored(&webhook.signature_versions);
     let sigs = (
         sign_body(&webhook.secret, sample_payload.as_bytes()),
         sign_body_v2(&webhook.secret, sample_payload.as_bytes()),
@@ -769,19 +919,30 @@ fn build_verify_recipe_at(webhook: &WebhookRow, now_unix: u64) -> VerifyRecipe {
             v3: SIG_HEADER_V3,
             ts: TIMESTAMP_HEADER,
         };
-        VerifyRecipeSnippets {
-            curl: signed_curl_snippet(
-                &webhook.url,
-                &sample_payload,
-                &[
-                    (header_name, &sig),
-                    (header_name_v2, &sig_v2),
-                    (TIMESTAMP_HEADER, &now_str),
-                    (SIG_HEADER_V3, &sig_v3),
-                ],
-            ),
-            python: signed_python_snippet(&hdrs),
-            node: signed_node_snippet(&hdrs),
+        match mode {
+            SignatureVersions::All => VerifyRecipeSnippets {
+                curl: signed_curl_snippet(
+                    &webhook.url,
+                    &sample_payload,
+                    &[
+                        (header_name, &sig),
+                        (header_name_v2, &sig_v2),
+                        (TIMESTAMP_HEADER, &now_str),
+                        (SIG_HEADER_V3, &sig_v3),
+                    ],
+                ),
+                python: signed_python_snippet(&hdrs),
+                node: signed_node_snippet(&hdrs),
+            },
+            SignatureVersions::V3Only => VerifyRecipeSnippets {
+                curl: signed_curl_snippet(
+                    &webhook.url,
+                    &sample_payload,
+                    &[(TIMESTAMP_HEADER, &now_str), (SIG_HEADER_V3, &sig_v3)],
+                ),
+                python: signed_python_snippet_v3_only(&hdrs),
+                node: signed_node_snippet_v3_only(&hdrs),
+            },
         }
     } else {
         VerifyRecipeSnippets {
@@ -795,10 +956,11 @@ fn build_verify_recipe_at(webhook: &WebhookRow, now_unix: u64) -> VerifyRecipe {
         id: webhook.id.clone(),
         name: webhook.name.clone(),
         url: webhook.url.clone(),
-        header_name: header_name.to_string(),
-        header_name_v2: header_name_v2.to_string(),
+        header_name: (mode == SignatureVersions::All).then(|| header_name.to_string()),
+        header_name_v2: (mode == SignatureVersions::All).then(|| header_name_v2.to_string()),
         header_name_v3: SIG_HEADER_V3.to_string(),
         timestamp_header_name: TIMESTAMP_HEADER.to_string(),
+        signature_versions: webhook.signature_versions.clone(),
         tolerance_seconds: SIG_V3_TOLERANCE_SECS,
         sample_payload,
         snippets,
@@ -853,6 +1015,21 @@ fn signed_python_snippet(h: &RecipeHeaders) -> String {
     )
 }
 
+/// Receiver snippet for a V3-only webhook: no V1/V2 helpers, and a startup
+/// guard for the 48-byte minimum secret.
+fn signed_python_snippet_v3_only(h: &RecipeHeaders) -> String {
+    format!(
+        "# Python receiver — this webhook sends only V3: verify the {v3} header (replay-protected: HMAC-SHA384 over '<{ts}>.<body>').\nimport hmac, hashlib, os, re, time\n\n# Set WEBHOOK_SECRET to this webhook's signing secret; it is not shown here.\nSECRET = os.environ.get('WEBHOOK_SECRET', '').encode()\nif len(SECRET) < {min}:\n    raise SystemExit('WEBHOOK_SECRET must be at least {min} bytes')\nHEADER_V3 = {v3_lit}\nHEADER_TS = {ts_lit}\nTOLERANCE = {tol}\n\ndef verify_v3(raw_body: bytes, received_ts: str, received_sig: str, now=None) -> bool:\n    if not re.fullmatch(r'[1-9][0-9]{{0,11}}', received_ts or ''):\n        return False\n    if not re.fullmatch(r'{algo_v3}=[0-9a-f]{{96}}', received_sig or ''):\n        return False\n    signed = received_ts.encode() + b'.' + raw_body\n    expected = '{algo_v3}=' + hmac.new(SECRET, signed, hashlib.{algo_v3}).hexdigest()\n    if not hmac.compare_digest(expected, received_sig):\n        return False\n    # Check the clock only after the MAC verifies.\n    return abs((time.time() if now is None else now) - int(received_ts)) <= TOLERANCE\n\n# In Flask / FastAPI / Django (return the same 401 for every failure):\n#   ok = verify_v3(request.get_data(), request.headers.get(HEADER_TS), request.headers.get(HEADER_V3))\n# Recommended: remember each accepted (timestamp, signature) pair for at least\n# 600 seconds and reject repeats; treat deliveries as idempotent.\n",
+        v3 = h.v3,
+        ts = h.ts,
+        v3_lit = python_string_literal(h.v3),
+        ts_lit = python_string_literal(h.ts),
+        min = V3_ONLY_MIN_SECRET_BYTES,
+        tol = SIG_V3_TOLERANCE_SECS,
+        algo_v3 = SIG_ALGO_V3,
+    )
+}
+
 fn unsigned_python_snippet() -> String {
     // Explicit signal that the body is unauthenticated — anyone who can
     // reach the URL can forge events. Operators should add a secret if
@@ -874,6 +1051,20 @@ fn signed_node_snippet(h: &RecipeHeaders) -> String {
         tol = SIG_V3_TOLERANCE_SECS,
         algo = SIG_ALGO,
         algo_v2 = SIG_ALGO_V2,
+        algo_v3 = SIG_ALGO_V3,
+    )
+}
+
+/// Node counterpart of `signed_python_snippet_v3_only`.
+fn signed_node_snippet_v3_only(h: &RecipeHeaders) -> String {
+    format!(
+        "// Node.js receiver — this webhook sends only V3: verify the {v3} header (replay-protected: HMAC-SHA384 over '<{ts}>.<body>').\nconst crypto = require('crypto');\n\n// Set WEBHOOK_SECRET to this webhook's signing secret; it is not shown here.\nconst SECRET = process.env.WEBHOOK_SECRET || '';\nif (Buffer.byteLength(SECRET) < {min}) throw new Error('WEBHOOK_SECRET must be at least {min} bytes');\nconst HEADER_V3 = {v3_lit};\nconst HEADER_TS = {ts_lit};\nconst TOLERANCE = {tol};\n\nfunction safeEqual(expected, receivedSig) {{\n  const a = Buffer.from(expected);\n  const b = Buffer.from(receivedSig || '');\n  return a.length === b.length && crypto.timingSafeEqual(a, b);\n}}\n\nfunction verifyV3(rawBody, receivedTs, receivedSig, now = Date.now() / 1000) {{\n  if (!/^[1-9][0-9]{{0,11}}$/.test(receivedTs || '')) return false;\n  if (!/^{algo_v3}=[0-9a-f]{{96}}$/.test(receivedSig || '')) return false;\n  const mac = crypto.createHmac('{algo_v3}', SECRET).update(receivedTs).update('.').update(rawBody).digest('hex');\n  if (!safeEqual('{algo_v3}=' + mac, receivedSig)) return false;\n  // Check the clock only after the MAC verifies.\n  return Math.abs(now - Number(receivedTs)) <= TOLERANCE;\n}}\n\n// In Express (return the same 401 for every failure):\n//   app.post('/hook', express.raw({{ type: 'application/json' }}), (req, res) => {{\n//     if (!verifyV3(req.body, req.get(HEADER_TS), req.get(HEADER_V3))) return res.sendStatus(401);\n//     res.sendStatus(200);\n//   }});\n// Recommended: remember each accepted (timestamp, signature) pair for at least\n// 600 seconds and reject repeats; treat deliveries as idempotent.\n",
+        v3 = h.v3,
+        ts = h.ts,
+        v3_lit = js_string_literal(h.v3),
+        ts_lit = js_string_literal(h.ts),
+        min = V3_ONLY_MIN_SECRET_BYTES,
+        tol = SIG_V3_TOLERANCE_SECS,
         algo_v3 = SIG_ALGO_V3,
     )
 }
@@ -911,7 +1102,7 @@ pub async fn verify_recipe_handler(
     ensure_admin(&user)?;
 
     let webhook = sqlx::query_as::<_, WebhookRow>(
-        "SELECT id, name, url, secret, kinds, enabled, flavor, created_by, created_at \
+        "SELECT id, name, url, secret, kinds, enabled, flavor, signature_versions, created_by, created_at \
          FROM webhooks WHERE id = $1",
     )
     .bind(&id)
@@ -1250,7 +1441,7 @@ pub async fn dispatch_event(pool: &PgPool, event: WebhookEvent) {
     // Postgres array containment: kinds @> ARRAY[$2]
     let webhooks = match sqlx::query_as::<_, WebhookRow>(
         r#"
-        SELECT id, name, url, secret, kinds, enabled, flavor, created_by, created_at
+        SELECT id, name, url, secret, kinds, enabled, flavor, signature_versions, created_by, created_at
           FROM webhooks
          WHERE enabled = TRUE
            AND $1 = ANY(kinds)
@@ -1284,7 +1475,8 @@ pub async fn dispatch_event(pool: &PgPool, event: WebhookEvent) {
 /// HMAC-SHA256(body, secret) → `X-Webhook-Signature: sha256=<hex>`,
 /// HMAC-SHA384(body, secret) → `X-Webhook-Signature-V2: sha384=<hex>`, and
 /// HMAC-SHA384(`<ts>.<body>`, secret) → `X-Webhook-Signature-V3: sha384=<hex>`
-/// alongside `X-Webhook-Timestamp: <ts>`.
+/// alongside `X-Webhook-Timestamp: <ts>`. A V3-only webhook
+/// (`signature_versions = 'v3'`) sends just the timestamp and V3 headers.
 /// Webhooks with an empty secret remain unsigned (no headers) so the
 /// "no sender authentication needed" path keeps working.
 ///
@@ -1310,11 +1502,13 @@ fn build_request_at(
         .post(&webhook.url)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(body.to_owned());
-    if let Some(sig) = sign_body(&webhook.secret, body.as_bytes()) {
-        req = req.header(SIG_HEADER, sig);
-    }
-    if let Some(sig) = sign_body_v2(&webhook.secret, body.as_bytes()) {
-        req = req.header(SIG_HEADER_V2, sig);
+    if SignatureVersions::from_stored(&webhook.signature_versions) == SignatureVersions::All {
+        if let Some(sig) = sign_body(&webhook.secret, body.as_bytes()) {
+            req = req.header(SIG_HEADER, sig);
+        }
+        if let Some(sig) = sign_body_v2(&webhook.secret, body.as_bytes()) {
+            req = req.header(SIG_HEADER_V2, sig);
+        }
     }
     if let Some(sig) = sign_body_v3(&webhook.secret, now_unix, body.as_bytes()) {
         req = req
@@ -1334,6 +1528,11 @@ async fn deliver_one(pool: &PgPool, webhook: &WebhookRow, event: &WebhookEvent) 
             return;
         }
     };
+
+    if let Some(reason) = signing_refusal(webhook) {
+        record_delivery(pool, &webhook.id, kind, &body, None, None, Some(reason)).await;
+        return;
+    }
 
     let client = crate::crypto::tls::http_client_builder()
         .timeout(REQUEST_TIMEOUT)
@@ -1472,7 +1671,7 @@ pub async fn run_overdue_digest(pool: &PgPool) -> anyhow::Result<usize> {
     // cadence honest while still preventing same-tick spam.
     let webhooks = sqlx::query_as::<_, WebhookRow>(
         r#"
-        SELECT id, name, url, secret, kinds, enabled, flavor, created_by, created_at
+        SELECT id, name, url, secret, kinds, enabled, flavor, signature_versions, created_by, created_at
           FROM webhooks
          WHERE enabled = TRUE
            AND 'overdue_digest' = ANY(kinds)
@@ -1588,6 +1787,17 @@ mod audit_tests {
     }
 
     async fn make(state: &AppState, url: &str, secret: &str) -> Result<WebhookView, StatusCode> {
+        make_mode(state, url, secret, None)
+            .await
+            .map_err(|e| e.status)
+    }
+
+    async fn make_mode(
+        state: &AppState,
+        url: &str,
+        secret: &str,
+        mode: Option<&str>,
+    ) -> Result<WebhookView, HookError> {
         create_handler(
             State(state.clone()),
             admin(),
@@ -1598,6 +1808,7 @@ mod audit_tests {
                 secret: Some(secret.into()),
                 kinds: None,
                 flavor: None,
+                signature_versions: mode.map(Into::into),
             }),
         )
         .await
@@ -1609,6 +1820,14 @@ mod audit_tests {
         id: &str,
         req: UpdateRequest,
     ) -> Result<WebhookView, StatusCode> {
+        patch_full(state, id, req).await.map_err(|e| e.status)
+    }
+
+    async fn patch_full(
+        state: &AppState,
+        id: &str,
+        req: UpdateRequest,
+    ) -> Result<WebhookView, HookError> {
         update_handler(
             State(state.clone()),
             admin(),
@@ -1628,6 +1847,7 @@ mod audit_tests {
             kinds: None,
             enabled: None,
             flavor: None,
+            signature_versions: None,
         }
     }
 
@@ -1658,7 +1878,14 @@ mod audit_tests {
         assert_eq!(c.asset_id, None);
         assert_eq!(
             c.detail_keys(),
-            ["enabled", "flavor", "kinds", "signed", "webhookId"]
+            [
+                "enabled",
+                "flavor",
+                "kinds",
+                "signatureVersions",
+                "signed",
+                "webhookId"
+            ]
         );
         assert_eq!(c.detail["webhookId"], hook.id.as_str());
         assert_eq!(c.detail["signed"], true);
@@ -1688,6 +1915,7 @@ mod audit_tests {
                 "enabled",
                 "flavor",
                 "kinds",
+                "signatureVersions",
                 "signed",
                 "webhookId"
             ]
@@ -1848,10 +2076,11 @@ mod audit_tests {
                 secret: None,
                 kinds: None,
                 flavor: None,
+                signature_versions: None,
             }),
         )
         .await;
-        assert_eq!(denied.err(), Some(StatusCode::FORBIDDEN));
+        assert_eq!(denied.err().map(|e| e.status), Some(StatusCode::FORBIDDEN));
         assert_eq!(
             make(&state, "ftp://nope", "").await.err(),
             Some(StatusCode::BAD_REQUEST)
@@ -1947,6 +2176,316 @@ mod audit_tests {
             assert!(!body.contains("\"secret\""), "secret key present: {body}");
         }
     }
+
+    /// 72 random bytes (two UUIDs).
+    fn long_secret() -> String {
+        format!(
+            "{}{}",
+            crate::crypto::rand::uuid_v4(),
+            crate::crypto::rand::uuid_v4()
+        )
+    }
+
+    fn bad_request(r: Result<WebhookView, HookError>) -> &'static str {
+        let e = r.expect_err("expected a refusal");
+        assert_eq!(e.status, StatusCode::BAD_REQUEST);
+        e.message
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs Postgres (DATABASE_URL)"]
+    async fn v3_only_create_requires_a_48_byte_secret(pool: sqlx::PgPool) {
+        seed_user(&pool, "root").await;
+        let (state, _dir) = app_state(pool.clone());
+        let (url, _) = creds();
+        let long = long_secret();
+        let exact = &long[..48];
+        let short = &long[..47];
+        assert!(bad_request(make_mode(&state, &url, short, Some("v3")).await).contains("48 bytes"));
+        assert!(bad_request(make_mode(&state, &url, "", Some("v3")).await).contains("no secret"));
+        let ok = make_mode(&state, &url, exact, Some("v3")).await.unwrap();
+        assert_eq!(ok.signature_versions, "v3");
+        let ok = make_mode(&state, &url, &long, Some("v3")).await.unwrap();
+        assert_eq!(ok.signature_versions, "v3");
+        // Default mode is `all`, any secret length.
+        let d = make_mode(&state, &url, short, None).await.unwrap();
+        assert_eq!(d.signature_versions, "all");
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM webhooks")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(n, 3);
+        assert_eq!(audit_rows(&pool, "webhook.create").await.len(), 3);
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs Postgres (DATABASE_URL)"]
+    async fn switching_to_v3_only_checks_the_stored_secret(pool: sqlx::PgPool) {
+        seed_user(&pool, "root").await;
+        let (state, _dir) = app_state(pool.clone());
+        let (url, short) = creds();
+        let hook = make(&state, &url, &short).await.unwrap();
+        let switch = UpdateRequest {
+            signature_versions: Some("v3".into()),
+            ..no_change()
+        };
+        assert!(bad_request(patch_full(&state, &hook.id, switch).await).contains("48 bytes"));
+        assert!(audit_rows(&pool, "webhook.update").await.is_empty());
+        // Supplying a long secret in the same request succeeds.
+        let ok = patch_full(
+            &state,
+            &hook.id,
+            UpdateRequest {
+                signature_versions: Some("v3".into()),
+                secret: Some(long_secret()),
+                ..no_change()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok.signature_versions, "v3");
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs Postgres (DATABASE_URL)"]
+    async fn a_v3_only_webhook_cannot_lose_or_shorten_its_secret(pool: sqlx::PgPool) {
+        seed_user(&pool, "root").await;
+        let (state, _dir) = app_state(pool.clone());
+        let (url, _) = creds();
+        let hook = make_mode(&state, &url, &long_secret(), Some("v3"))
+            .await
+            .unwrap();
+        let shorten = UpdateRequest {
+            secret: Some(crate::crypto::rand::uuid_v4().to_string()),
+            ..no_change()
+        };
+        assert!(bad_request(patch_full(&state, &hook.id, shorten).await).contains("48 bytes"));
+        let clear = UpdateRequest {
+            secret: Some(String::new()),
+            ..no_change()
+        };
+        assert!(bad_request(patch_full(&state, &hook.id, clear).await).contains("no secret"));
+        // Unrelated edits keep working.
+        let off = UpdateRequest {
+            enabled: Some(false),
+            ..no_change()
+        };
+        assert!(!patch_full(&state, &hook.id, off).await.unwrap().enabled);
+        // Back to `all` while clearing the secret is allowed (unsigned).
+        let back = patch_full(
+            &state,
+            &hook.id,
+            UpdateRequest {
+                secret: Some(String::new()),
+                signature_versions: Some("all".into()),
+                ..no_change()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(back.signature_versions, "all");
+        assert!(!back.signed);
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs Postgres (DATABASE_URL)"]
+    async fn signature_versions_is_audited_and_listed_in_changed(pool: sqlx::PgPool) {
+        seed_user(&pool, "root").await;
+        let (state, _dir) = app_state(pool.clone());
+        let (url, _) = creds();
+        let hook = make_mode(&state, &url, &long_secret(), Some("v3"))
+            .await
+            .unwrap();
+        let rows = audit_rows(&pool, "webhook.create").await;
+        assert_eq!(rows[0].detail["signatureVersions"], "v3");
+        patch_full(
+            &state,
+            &hook.id,
+            UpdateRequest {
+                signature_versions: Some("all".into()),
+                ..no_change()
+            },
+        )
+        .await
+        .unwrap();
+        let rows = audit_rows(&pool, "webhook.update").await;
+        assert_eq!(rows[0].detail["signatureVersions"], "all");
+        assert_eq!(
+            rows[0].detail["changed"],
+            serde_json::json!(["signatureVersions"])
+        );
+        // v3 -> all is flagged as a signing downgrade.
+        assert_eq!(rows[0].detail["signingDowngrade"], true);
+        // An unrelated edit, and all -> v3, carry no such key.
+        patch_full(
+            &state,
+            &hook.id,
+            UpdateRequest {
+                enabled: Some(false),
+                ..no_change()
+            },
+        )
+        .await
+        .unwrap();
+        patch_full(
+            &state,
+            &hook.id,
+            UpdateRequest {
+                signature_versions: Some("v3".into()),
+                ..no_change()
+            },
+        )
+        .await
+        .unwrap();
+        let rows = audit_rows(&pool, "webhook.update").await;
+        assert_eq!(rows.len(), 3);
+        for r in &rows[1..] {
+            assert!(r.detail.get("signingDowngrade").is_none());
+        }
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs Postgres (DATABASE_URL)"]
+    async fn migration_defaults_and_constraints(pool: sqlx::PgPool) {
+        seed_user(&pool, "root").await;
+        sqlx::query("INSERT INTO webhooks (id, name, url, secret, kinds, enabled, flavor, created_by) VALUES ('w1', 'n', 'https://x.test/h', '', ARRAY['assigned'], TRUE, 'slack', 'root')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mode: String =
+            sqlx::query_scalar("SELECT signature_versions FROM webhooks WHERE id = 'w1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(mode, "all");
+        // Unknown value rejected by the CHECK.
+        let bad = sqlx::query("UPDATE webhooks SET signature_versions = 'v2' WHERE id = 'w1'")
+            .execute(&pool)
+            .await;
+        assert!(bad.is_err());
+        // v3 with a short secret rejected by the CHECK.
+        let short = sqlx::query(
+            "UPDATE webhooks SET signature_versions = 'v3', secret = 'short' WHERE id = 'w1'",
+        )
+        .execute(&pool)
+        .await;
+        assert!(short.is_err());
+        // 16 x 3-byte chars = 48 bytes is accepted.
+        let multibyte = "\u{4e16}".repeat(16);
+        sqlx::query("UPDATE webhooks SET signature_versions = 'v3', secret = $1 WHERE id = 'w1'")
+            .bind(&multibyte)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs Postgres (DATABASE_URL)"]
+    async fn raw_sql_cannot_make_a_v3_row_with_a_short_secret(pool: sqlx::PgPool) {
+        seed_user(&pool, "root").await;
+        let short = &long_secret()[..20];
+        sqlx::query("INSERT INTO webhooks (id, name, url, secret, kinds, enabled, flavor, created_by) VALUES ('w1', 'n', 'https://x.test/h', $1, ARRAY['assigned'], TRUE, 'slack', 'root')")
+            .bind(short)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let e = sqlx::query("UPDATE webhooks SET signature_versions = 'v3' WHERE id = 'w1'")
+            .execute(&pool)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("webhooks_v3_only_secret_min"), "{e}");
+        // A v3 row cannot take a short secret either.
+        sqlx::query("UPDATE webhooks SET signature_versions = 'v3', secret = $1 WHERE id = 'w1'")
+            .bind(long_secret())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let e = sqlx::query("UPDATE webhooks SET secret = $1 WHERE id = 'w1'")
+            .bind(short)
+            .execute(&pool)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("webhooks_v3_only_secret_min"), "{e}");
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs Postgres (DATABASE_URL)"]
+    async fn deliver_one_refuses_a_v3_only_row_with_a_short_secret(pool: sqlx::PgPool) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        seed_user(&pool, "root").await;
+        let (state, _dir) = app_state(pool.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        let task = tokio::spawn(async move {
+            while listener.accept().await.is_ok() {
+                h.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        // Parent row with a valid secret; the short one lives only in memory.
+        let hook = make_mode(
+            &state,
+            &format!("http://{addr}/hook"),
+            &long_secret(),
+            Some("v3"),
+        )
+        .await
+        .unwrap();
+        let mut row = sqlx::query_as::<_, WebhookRow>(
+            "SELECT id, name, url, secret, kinds, enabled, flavor, signature_versions, created_by, created_at FROM webhooks WHERE id = $1",
+        )
+        .bind(&hook.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        row.secret = long_secret()[..10].to_string();
+        let event = WebhookEvent {
+            kind: "assigned".into(),
+            title: "t".into(),
+            body: "b".into(),
+            color: "#000000".into(),
+            fields: Vec::new(),
+            items: Vec::new(),
+        };
+        deliver_one(&pool, &row, &event).await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        task.abort();
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        let rows: Vec<(Option<String>, Option<i32>)> =
+            sqlx::query_as("SELECT error, http_status FROM webhook_deliveries")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0.as_deref(), signing_refusal(&row));
+        assert!(rows[0].0.is_some());
+        assert_eq!(rows[0].1, None);
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs Postgres (DATABASE_URL)"]
+    async fn unknown_signature_versions_is_a_400(pool: sqlx::PgPool) {
+        seed_user(&pool, "root").await;
+        let (state, _dir) = app_state(pool.clone());
+        let (url, secret) = creds();
+        let msg = bad_request(make_mode(&state, &url, &secret, Some("v2")).await);
+        assert!(msg.contains("signatureVersions"));
+        let hook = make(&state, &url, &secret).await.unwrap();
+        let msg = bad_request(
+            patch_full(
+                &state,
+                &hook.id,
+                UpdateRequest {
+                    signature_versions: Some("V3".into()),
+                    ..no_change()
+                },
+            )
+            .await,
+        );
+        assert!(msg.contains("signatureVersions"));
+    }
 }
 
 #[cfg(test)]
@@ -1962,9 +2501,26 @@ mod recipe_tests {
             kinds: vec!["assigned".into()],
             enabled: true,
             flavor: "slack".into(),
+            signature_versions: "all".into(),
             created_by: "root".into(),
             created_at: Utc::now(),
         }
+    }
+
+    fn row_v3(secret: &str) -> WebhookRow {
+        WebhookRow {
+            signature_versions: "v3".into(),
+            ..row(secret)
+        }
+    }
+
+    /// 72 random bytes (two UUIDs); slice for boundary lengths.
+    fn long_secret() -> String {
+        format!(
+            "{}{}",
+            crate::crypto::rand::uuid_v4(),
+            crate::crypto::rand::uuid_v4()
+        )
     }
 
     #[test]
@@ -1982,7 +2538,7 @@ mod recipe_tests {
             .snippets
             .curl
             .contains(&format!("-H 'X-Webhook-Signature-V2: {sig_v2}'")));
-        assert_eq!(r.header_name_v2, "X-Webhook-Signature-V2");
+        assert_eq!(r.header_name_v2.as_deref(), Some("X-Webhook-Signature-V2"));
         assert!(r.snippets.python.contains("verify_v2"));
         assert!(r.snippets.node.contains("verifyV2"));
         // Existing receivers copy the v1 verifier; every snippet must keep
@@ -2106,6 +2662,225 @@ mod recipe_tests {
             reference_verify_v3(&secret, ts_hdr, &v3, body.as_bytes(), unix_now()),
             Ok(())
         );
+    }
+
+    #[test]
+    fn all_mode_sends_v1_v2_v3_and_v3_only_sends_just_the_v3_pair() {
+        let secret = long_secret();
+        let client = crate::crypto::tls::http_client_builder().build().unwrap();
+        let body = r#"{"text":"hi"}"#;
+        let ts = 1_700_000_000;
+        let all = build_request_at(&client, &row(&secret), body, ts)
+            .build()
+            .unwrap();
+        let v3 = build_request_at(&client, &row_v3(&secret), body, ts)
+            .build()
+            .unwrap();
+        for h in [SIG_HEADER, SIG_HEADER_V2, SIG_HEADER_V3, TIMESTAMP_HEADER] {
+            assert!(all.headers().contains_key(h), "{h}");
+        }
+        assert!(!v3.headers().contains_key(SIG_HEADER));
+        assert!(!v3.headers().contains_key(SIG_HEADER_V2));
+        for h in [SIG_HEADER_V3, TIMESTAMP_HEADER] {
+            assert_eq!(all.headers().get(h), v3.headers().get(h), "{h}");
+        }
+    }
+
+    #[tokio::test]
+    async fn v3_only_wire_request_has_no_v1_or_v2_header() {
+        let secret = long_secret();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let h = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut c, _) = l.accept().unwrap();
+            let _ = c.set_read_timeout(Some(Duration::from_secs(10)));
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = c.read(&mut chunk).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let _ =
+                c.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+        let mut w = row_v3(&secret);
+        w.url = format!("http://{addr}/hook");
+        let client = crate::crypto::tls::http_client_builder().build().unwrap();
+        let resp = build_request(&client, &w, r#"{"text":"hi"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let head = tokio::task::spawn_blocking(move || h.join().unwrap())
+            .await
+            .unwrap()
+            .to_ascii_lowercase();
+        // `x-webhook-signature` prefixes the V3 name, so match the trailing ": ".
+        assert!(!head.contains("x-webhook-signature: "), "{head}");
+        assert!(!head.contains("x-webhook-signature-v2: "), "{head}");
+        assert!(head.contains("x-webhook-signature-v3: "), "{head}");
+        assert!(head.contains("x-webhook-timestamp: "), "{head}");
+    }
+
+    #[test]
+    fn validate_signing_enforces_48_utf8_bytes_only_in_v3_mode() {
+        let long = long_secret();
+        for n in [0, 1, 47] {
+            assert_eq!(validate_signing("all", &long[..n]), Ok(()));
+        }
+        let none = validate_signing("v3", "").unwrap_err();
+        assert_eq!(none.status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            none.message,
+            "V3-only signing requires a secret of at least 48 bytes; this webhook has no secret"
+        );
+        let short = validate_signing("v3", &long[..47]).unwrap_err();
+        assert_eq!(
+            short.message,
+            "V3-only signing requires a secret of at least 48 bytes (UTF-8 byte length)"
+        );
+        assert_eq!(validate_signing("v3", &long[..48]), Ok(()));
+        assert_eq!(validate_signing("v3", &long), Ok(()));
+        // 16 x 3-byte chars = 48 bytes.
+        assert_eq!(validate_signing("v3", &"\u{4e16}".repeat(16)), Ok(()));
+        let mixed = format!("{}ab", "\u{4e16}".repeat(15));
+        assert_eq!(mixed.len(), 47);
+        assert!(validate_signing("v3", &mixed).is_err());
+        for bad in ["v2", "", "V3"] {
+            let e = validate_signing(bad, &long).unwrap_err();
+            assert_eq!(e.message, "signatureVersions must be \"all\" or \"v3\"");
+        }
+    }
+
+    #[test]
+    fn stored_unknown_mode_is_treated_as_v3_only() {
+        assert_eq!(
+            SignatureVersions::from_stored("bogus"),
+            SignatureVersions::V3Only
+        );
+        assert_eq!(
+            SignatureVersions::from_stored("all"),
+            SignatureVersions::All
+        );
+        let mut w = row(&long_secret());
+        w.signature_versions = "bogus".into();
+        let client = crate::crypto::tls::http_client_builder().build().unwrap();
+        let req = build_request_at(&client, &w, "{}", 1_700_000_000)
+            .build()
+            .unwrap();
+        assert!(!req.headers().contains_key(SIG_HEADER));
+        assert!(req.headers().contains_key(SIG_HEADER_V3));
+    }
+
+    #[test]
+    fn signing_refusal_blocks_a_v3_only_row_with_a_short_or_empty_secret() {
+        let long = long_secret();
+        assert_eq!(signing_refusal(&row("")), None);
+        assert_eq!(signing_refusal(&row(&long[..5])), None);
+        assert_eq!(signing_refusal(&row_v3(&long)), None);
+        assert_eq!(signing_refusal(&row_v3(&long[..48])), None);
+        assert!(signing_refusal(&row_v3("")).is_some());
+        assert!(signing_refusal(&row_v3(&long[..47])).is_some());
+    }
+
+    #[test]
+    fn v3_only_recipe_has_only_the_v3_pair() {
+        let secret = long_secret();
+        let r = build_verify_recipe_at(&row_v3(&secret), 1_700_000_000);
+        let v = serde_json::to_value(&r).unwrap();
+        assert!(v.get("headerName").is_none());
+        assert!(v.get("headerNameV2").is_none());
+        assert_eq!(v["headerNameV3"], "X-Webhook-Signature-V3");
+        assert_eq!(v["signatureVersions"], "v3");
+        assert!(!serde_json::to_string(&r).unwrap().contains(&secret));
+        let curl = &r.snippets.curl;
+        assert!(curl.contains("X-Webhook-Timestamp: 1700000000"));
+        assert!(curl.contains("-H 'X-Webhook-Signature-V3: "));
+        assert!(!curl.contains("-H 'X-Webhook-Signature: "));
+        assert!(!curl.contains("Signature-V2"));
+        for s in [&r.snippets.python, &r.snippets.node] {
+            assert!(!s.contains("HEADER_V2") && !s.contains("sha256"), "{s}");
+            assert!(s.contains("only V3") && s.contains("48"), "{s}");
+        }
+        assert!(!r.snippets.python.contains("def verify("));
+        assert!(!r.snippets.python.contains("verify_v2"));
+        assert!(!r.snippets.node.contains("verifyV2"));
+        assert!(!r.snippets.node.contains("function verify("));
+    }
+
+    #[test]
+    fn all_mode_recipe_json_is_unchanged() {
+        let r = build_verify_recipe_at(&row(&long_secret()), 1_700_000_000);
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["headerName"], "X-Webhook-Signature");
+        assert_eq!(v["headerNameV2"], "X-Webhook-Signature-V2");
+        assert_eq!(v["signatureVersions"], "all");
+        assert!(r.snippets.python.contains("HEADER_V2"));
+        assert!(r.snippets.node.contains("verifyV2"));
+    }
+
+    #[test]
+    fn view_reports_signature_versions() {
+        let v: WebhookView = row_v3(&long_secret()).into();
+        let j = serde_json::to_value(&v).unwrap();
+        assert_eq!(j["signatureVersions"], "v3");
+        let j = serde_json::to_value(WebhookView::from(row(""))).unwrap();
+        assert_eq!(j["signatureVersions"], "all");
+    }
+
+    #[test]
+    fn v3_only_snippets_verify_and_refuse_a_short_secret() {
+        let secret = long_secret();
+        let ts = 1_700_000_000u64;
+        let body = r#"{"a":1}"#;
+        let r = build_verify_recipe_at(&row_v3(&secret), ts);
+        let good = sign_body_v3(&secret, ts, body.as_bytes()).unwrap();
+        let bad = sign_body_v3(&secret, ts + 1, body.as_bytes()).unwrap();
+        let dir = std::env::temp_dir().join(format!("wh-v3o-{}", crate::crypto::rand::uuid_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let py = dir.join("v.py");
+        std::fs::write(
+            &py,
+            format!(
+                "{}\nprint(int(verify_v3({body:?}.encode(), '{ts}', '{good}', {ts})))\nprint(int(verify_v3({body:?}.encode(), '{ts}', '{bad}', {ts})))\n",
+                r.snippets.python
+            ),
+        )
+        .unwrap();
+        let js = dir.join("v.js");
+        std::fs::write(
+            &js,
+            format!(
+                "{}\nconsole.log(verifyV3(Buffer.from('{body}'), '{ts}', '{good}', {ts}) ? 1 : 0);\nconsole.log(verifyV3(Buffer.from('{body}'), '{ts}', '{bad}', {ts}) ? 1 : 0);\n",
+                r.snippets.node
+            ),
+        )
+        .unwrap();
+        let mut result = Ok(());
+        for (prog, file) in [("python3", &py), ("node", &js)] {
+            match run_interp(prog, file, &secret) {
+                Err(e) => result = Err(e),
+                Ok(None) => {}
+                Ok(Some(o)) => {
+                    let out = String::from_utf8_lossy(&o.stdout).to_string();
+                    if !o.status.success() || out.lines().collect::<Vec<_>>() != ["1", "0"] {
+                        result = Err(format!("{prog}: got {out:?}"));
+                    }
+                    if let Ok(Some(e)) = run_interp(prog, file, &secret[..47]) {
+                        if e.status.success() {
+                            result = Err(format!("{prog}: 47-byte secret was accepted"));
+                        }
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        result.unwrap();
     }
 
     #[tokio::test]

@@ -667,8 +667,9 @@ ML-KEM groups are pending validation and are offered only when listed in
 P-384 and P-256.
 
 Webhook HMAC secrets shorter than 14 bytes (112 bits) are not an approved use
-of HMAC under NIST SP 800-131A; the key length is not enforced (documentation
-only). Each signed webhook delivery carries `X-Webhook-Signature`
+of HMAC under NIST SP 800-131A; the key length is not enforced for `all`
+webhooks (documentation only) and is enforced at 48 bytes for V3-only webhooks
+(see "Signature versions" below). Each signed webhook delivery carries `X-Webhook-Signature`
 (`sha256=<hex>`, HMAC-SHA-256) and `X-Webhook-Signature-V2` (`sha384=<hex>`,
 HMAC-SHA-384) over the same body. Receivers that must meet CNSA 2.0 should
 require V2 and use a secret of at least 48 bytes.
@@ -686,6 +687,36 @@ body only and can be replayed indefinitely. V3 binds the send time:
 
 V3 is CNSA 2.0 strength only with a secret of at least 48 bytes, and
 receivers must refuse to run with an empty secret.
+
+#### Signature versions
+
+Each webhook has a signature-versions setting:
+
+- `all` (default, for new and existing webhooks): sends V1, V2 and V3.
+- `v3` (V3 only, CNSA 2.0): sends only `X-Webhook-Timestamp` and
+  `X-Webhook-Signature-V3`, so the replayable body-only V1 and V2 headers are
+  not on the wire.
+
+A V3-only webhook requires a secret of at least 48 bytes. The length is the
+UTF-8 byte length of the secret exactly as entered (no trimming, hex or base64
+decoding). Creating or updating a V3-only webhook with a missing or shorter
+secret returns HTTP 400 with the reason. That covers creating one, switching an
+existing webhook to V3 only while its stored secret is short, rotating to a
+short secret, and clearing the secret. The rule is a length check, not an
+entropy check (48 hex characters are only 192 bits); generate the secret with
+`openssl rand -base64 48`, and the secret should be random. A V3-only webhook is never sent unsigned: if its
+stored secret is somehow shorter than 48 bytes, the delivery is refused and
+recorded with an error.
+
+Deployments that follow CNSA 2.0 should use V3 only once their receivers
+verify V3; the default stays `all`. The `webhook.update` audit event records
+`signatureVersions`, and carries `"signingDowngrade": true` (only then) when a
+V3-only webhook is switched back to `all`, because that re-enables the
+replayable V1 and V2 headers.
+
+To migrate, first move every receiver to verify V3, then switch the webhook to
+V3 only. Rolling back to a binary older than migration 052 re-enables V1 and V2
+for V3-only webhooks.
 
 Receivers that want replay protection must **require V3 and ignore V1/V2**;
 otherwise an attacker who strips V3 can replay with the body-only headers.
