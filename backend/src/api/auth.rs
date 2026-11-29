@@ -1086,6 +1086,10 @@ mod callback_flow_tests {
     static NONCE: std::sync::LazyLock<String> =
         std::sync::LazyLock::new(|| crate::crypto::rand::uuid_v4().to_string());
 
+    /// Per-run client secret shared by the mock client and the HS256 forgery.
+    static CLIENT_SECRET: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| crate::crypto::rand::url_token(24).unwrap());
+
     /// Per-run P-256 key published in the JWKS next to the RSA one.
     static EC: std::sync::LazyLock<EcdsaKeyPair> = std::sync::LazyLock::new(|| {
         EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap()
@@ -1154,10 +1158,11 @@ mod callback_flow_tests {
 
     /// HS256 token keyed with the client secret, and an unsigned `none` token.
     fn id_token_hs256_and_none(nonce: &str) -> [String; 2] {
+        let secret = &*CLIENT_SECRET;
         let claims = B64U.encode(claims_for(nonce));
         let head = B64U.encode(r#"{"alg":"HS256","kid":"k1","typ":"JWT"}"#);
         let input = format!("{head}.{claims}");
-        let mac = crate::crypto::hmac::hmac_sha256(b"secret", input.as_bytes());
+        let mac = crate::crypto::hmac::hmac_sha256(secret.as_bytes(), input.as_bytes());
         let hs = format!("{input}.{}", B64U.encode(mac));
         let none = format!("{}.{claims}.", B64U.encode(r#"{"alg":"none","typ":"JWT"}"#));
         [hs, none]
@@ -1200,7 +1205,7 @@ mod callback_flow_tests {
             TokenUrl::new(format!("http://{token_addr}/token")).unwrap(),
         ));
         let client_id = ClientId::new("cid".into());
-        let client_secret = ClientSecret::new("secret".into());
+        let client_secret = ClientSecret::new(CLIENT_SECRET.clone());
         let client =
             OidcClient::from_provider_metadata(meta, client_id.clone(), Some(client_secret));
         OidcContext {

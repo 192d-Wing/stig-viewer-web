@@ -539,7 +539,7 @@ pub fn auth_state(state: &AppState) -> crate::api::auth::AppAuthState {
         Default::default(),
     );
     let client_id = ClientId::new("cid".into());
-    let client_secret = ClientSecret::new("secret".into());
+    let client_secret = ClientSecret::new(crate::crypto::rand::url_token(24).expect("rng"));
     let client = OidcClient::from_provider_metadata(meta, client_id.clone(), Some(client_secret));
     crate::api::auth::AppAuthState {
         pool: state.pool.clone(),

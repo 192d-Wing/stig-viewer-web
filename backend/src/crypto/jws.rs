@@ -178,6 +178,12 @@ mod tests {
 
     const MSG: &[u8] = b"header.payload";
 
+    fn rnd<const N: usize>() -> [u8; N] {
+        let mut b = [0u8; N];
+        crate::crypto::rand::fill(&mut b).unwrap();
+        b
+    }
+
     fn rsa_pair(bits: usize) -> (RsaPrivateKey, JwsVerifyKey) {
         let sk = RsaPrivateKey::new(&mut rsa::rand_core::OsRng, bits).unwrap();
         let pk = JwsVerifyKey::rsa(&sk.n().to_bytes_be(), &sk.e().to_bytes_be()).unwrap();
@@ -301,7 +307,7 @@ mod tests {
             p256.verify(JwsAlg::Rs256, MSG, &sig),
             Err(JwsError::AlgKeyMismatch)
         );
-        let ed = JwsVerifyKey::ed25519(&[7u8; 32]).unwrap();
+        let ed = JwsVerifyKey::ed25519(&rnd::<32>()).unwrap();
         assert_eq!(
             ed.verify(JwsAlg::Ps256, MSG, &sig),
             Err(JwsError::AlgKeyMismatch)
@@ -343,14 +349,14 @@ mod tests {
         assert!(JwsVerifyKey::rsa(&[], &[1, 0, 1]).is_err());
         assert!(JwsVerifyKey::rsa(&sk.n().to_bytes_be(), &[]).is_err());
 
-        assert!(JwsVerifyKey::ec_p256(&[1u8; 31], &[1u8; 32]).is_err());
-        assert!(JwsVerifyKey::ec_p256(&[1u8; 32], &[1u8; 33]).is_err());
-        assert!(JwsVerifyKey::ec_p384(&[1u8; 32], &[1u8; 48]).is_err());
-        assert!(JwsVerifyKey::ed25519(&[1u8; 31]).is_err());
-        assert!(JwsVerifyKey::ed25519(&[1u8; 33]).is_err());
+        assert!(JwsVerifyKey::ec_p256(&rnd::<31>(), &rnd::<32>()).is_err());
+        assert!(JwsVerifyKey::ec_p256(&rnd::<32>(), &rnd::<33>()).is_err());
+        assert!(JwsVerifyKey::ec_p384(&rnd::<32>(), &rnd::<48>()).is_err());
+        assert!(JwsVerifyKey::ed25519(&rnd::<31>()).is_err());
+        assert!(JwsVerifyKey::ed25519(&rnd::<33>()).is_err());
 
         // Right length, not on the curve: fails closed at verify.
-        let off = JwsVerifyKey::ec_p256(&[1u8; 32], &[2u8; 32]).unwrap();
+        let off = JwsVerifyKey::ec_p256(&rnd::<32>(), &rnd::<32>()).unwrap();
         assert_eq!(
             off.verify(JwsAlg::Es256, MSG, &[0u8; 64]),
             Err(JwsError::BadSignature)
@@ -374,7 +380,8 @@ mod tests {
             "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
         );
         use sha2::{Digest, Sha256 as S256};
-        let v = "some-verifier";
+        let v = crate::crypto::rand::url_token(32).unwrap();
+        let v = v.as_str();
         assert_eq!(
             pkce_s256_challenge(v),
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(S256::digest(v))

@@ -413,6 +413,11 @@ mod tests {
     const ISS: &str = "https://idp.test/realms/x";
     const CID: &str = "cid";
 
+    /// Per-call random value; no literal stands in for a nonce or secret.
+    fn fresh_nonce() -> String {
+        crate::crypto::rand::url_token(16).unwrap()
+    }
+
     /// One signing key of any supported type, with its JWK.
     enum TestSigner {
         Rsa(Box<RsaPrivateKey>),
@@ -553,6 +558,7 @@ mod tests {
 
     #[test]
     fn every_accepted_alg_verifies() {
+        let n = fresh_nonce();
         let cases: Vec<(&str, TestKey)> = vec![
             ("RS256", rsa_key(Some("k"), 2048)),
             ("PS256", rsa_key(Some("k"), 2048)),
@@ -561,10 +567,10 @@ mod tests {
             ("EdDSA", ed_key("k")),
         ];
         for (alg, k) in cases {
-            let t = token(alg, Some("k"), &claims_json("n1"), |m| k.sign(alg, m));
+            let t = token(alg, Some("k"), &claims_json(&n), |m| k.sign(alg, m));
             let v = verifier(jwks(&[&k.jwk]), all_algs());
-            assert!(check(&t, &v, "n1").is_ok(), "{alg}");
-            assert!(check(&t, &v, "other").is_err(), "{alg} wrong nonce");
+            assert!(check(&t, &v, &n).is_ok(), "{alg}");
+            assert!(check(&t, &v, &fresh_nonce()).is_err(), "{alg} wrong nonce");
             // Tampered payload.
             let mut parts: Vec<String> = t
                 .to_string()
@@ -572,33 +578,34 @@ mod tests {
                 .split('.')
                 .map(String::from)
                 .collect();
-            let mut c = claims_json("n1");
+            let mut c = claims_json(&n);
             c["sub"] = "someone-else".into();
             parts[1] = B64U.encode(c.to_string());
             let forged: CoreIdToken =
                 serde_json::from_value(Value::String(parts.join("."))).unwrap();
-            assert!(check(&forged, &v, "n1").is_err(), "{alg} tampered");
+            assert!(check(&forged, &v, &n).is_err(), "{alg} tampered");
         }
     }
 
     #[test]
     fn none_and_hmac_are_refused() {
+        let n = fresh_nonce();
         let k = rsa_key(Some("k"), 2048);
         let v = verifier(jwks(&[&k.jwk]), all_algs());
-        let none = token("none", None, &claims_json("n"), |_| vec![]);
-        assert!(check(&none, &v, "n").is_err());
+        let none = token("none", None, &claims_json(&n), |_| vec![]);
+        assert!(check(&none, &v, &n).is_err());
         // HS256 keyed with the client secret (the classic confusion attack):
         // the public-client verifier refuses symmetric algorithms outright,
         // even when HS256 is on the allow-list.
         let secret = crate::crypto::rand::url_token(16).unwrap();
-        let hs = token("HS256", Some("k"), &claims_json("n"), |m| {
+        let hs = token("HS256", Some("k"), &claims_json(&n), |m| {
             crate::crypto::hmac::hmac_sha256(secret.as_bytes(), m).to_vec()
         });
         let mut with_hs = all_algs();
         with_hs.push(CoreJwsSigningAlgorithm::HmacSha256);
         let v = verifier(jwks(&[&k.jwk]), with_hs);
         assert!(matches!(
-            sig_err(check(&hs, &v, "n")),
+            sig_err(check(&hs, &v, &n)),
             SignatureVerificationError::DisallowedAlg(_)
         ));
         // HS256 "signed" with the RSA modulus bytes as the key.
@@ -606,79 +613,78 @@ mod tests {
             TestSigner::Rsa(sk) => sk.n().to_bytes_be(),
             _ => unreachable!(),
         };
-        let hs = token("HS256", Some("k"), &claims_json("n"), |m| {
+        let hs = token("HS256", Some("k"), &claims_json(&n), |m| {
             crate::crypto::hmac::hmac_sha256(&rk, m).to_vec()
         });
-        assert!(check(&hs, &v, "n").is_err());
+        assert!(check(&hs, &v, &n).is_err());
     }
 
     #[test]
     fn algs_outside_the_allow_list_or_set_are_refused() {
+        let n = fresh_nonce();
         let k = rsa_key(Some("k"), 2048);
-        let t = token("RS256", Some("k"), &claims_json("n"), |m| {
-            k.sign("RS256", m)
-        });
+        let t = token("RS256", Some("k"), &claims_json(&n), |m| k.sign("RS256", m));
         // Allow-list without RS256.
         let v = verifier(jwks(&[&k.jwk]), vec![CoreJwsSigningAlgorithm::EdDsa]);
         assert!(matches!(
-            sig_err(check(&t, &v, "n")),
+            sig_err(check(&t, &v, &n)),
             SignatureVerificationError::DisallowedAlg(_)
         ));
         // RS384 even when allowed: not an accepted algorithm.
-        let t = token("RS384", Some("k"), &claims_json("n"), |m| {
-            k.sign("RS256", m)
-        });
+        let t = token("RS384", Some("k"), &claims_json(&n), |m| k.sign("RS256", m));
         let v = verifier(
             jwks(&[&k.jwk]),
             vec![CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha384],
         );
         assert!(matches!(
-            sig_err(check(&t, &v, "n")),
+            sig_err(check(&t, &v, &n)),
             SignatureVerificationError::UnsupportedAlg(_)
         ));
     }
 
     #[test]
     fn key_selection_rules() {
+        let n = fresh_nonce();
         let k = rsa_key(Some("k"), 2048);
-        let t = |kid: Option<&str>| token("RS256", kid, &claims_json("n"), |m| k.sign("RS256", m));
+        let t = |kid: Option<&str>| token("RS256", kid, &claims_json(&n), |m| k.sign("RS256", m));
         let v = verifier(jwks(&[&k.jwk]), all_algs());
         // Wrong kid.
         assert!(matches!(
-            sig_err(check(&t(Some("nope")), &v, "n")),
+            sig_err(check(&t(Some("nope")), &v, &n)),
             SignatureVerificationError::NoMatchingKey
         ));
         // No kid with exactly one key is accepted.
-        assert!(check(&t(None), &v, "n").is_ok());
+        assert!(check(&t(None), &v, &n).is_ok());
         // No kid with two eligible keys is ambiguous.
         let other = rsa_key(Some("k2"), 2048);
         let v = verifier(jwks(&[&k.jwk, &other.jwk]), all_algs());
         assert!(matches!(
-            sig_err(check(&t(None), &v, "n")),
+            sig_err(check(&t(None), &v, &n)),
             SignatureVerificationError::AmbiguousKeyId(_)
         ));
-        assert!(check(&t(Some("k")), &v, "n").is_ok());
+        assert!(check(&t(Some("k")), &v, &n).is_ok());
         // Duplicate kid: ambiguous too.
         let mut dup = other.jwk.clone();
         dup["kid"] = "k".into();
         let v = verifier(jwks(&[&k.jwk, &dup]), all_algs());
         assert!(matches!(
-            sig_err(check(&t(Some("k")), &v, "n")),
+            sig_err(check(&t(Some("k")), &v, &n)),
             SignatureVerificationError::AmbiguousKeyId(_)
         ));
     }
 
     #[test]
     fn key_must_suit_the_token() {
+        let n = fresh_nonce();
         // RS256 header against an EC key.
         let ec = ec_key("k", false);
         let rsa = rsa_key(Some("k"), 2048);
-        let t = token("RS256", Some("k"), &claims_json("n"), |m| {
+        let t = token("RS256", Some("k"), &claims_json(&n), |m| {
             rsa.sign("RS256", m)
         });
         let v = verifier(jwks(&[&ec.jwk]), all_algs());
         assert!(matches!(
-            sig_err(check(&t, &v, "n")),
+            sig_err(check(&t, &v, &n)),
             SignatureVerificationError::NoMatchingKey
         ));
         // Key's own `alg` disagrees with the header.
@@ -686,27 +692,27 @@ mod tests {
         j["alg"] = "PS256".into();
         let v = verifier(jwks(&[&j]), all_algs());
         assert!(matches!(
-            sig_err(check(&t, &v, "n")),
+            sig_err(check(&t, &v, &n)),
             SignatureVerificationError::NoMatchingKey
         ));
         // `use: enc`.
         let mut j = rsa.jwk.clone();
         j["use"] = "enc".into();
         let v = verifier(jwks(&[&j]), all_algs());
-        assert!(check(&t, &v, "n").is_err());
+        assert!(check(&t, &v, &n).is_err());
         // A key whose `alg` is not a JWS algorithm.
         let mut j = rsa.jwk.clone();
         j["alg"] = "RSA-OAEP".into();
         let v = verifier(jwks(&[&j]), all_algs());
-        assert!(check(&t, &v, "n").is_err());
+        assert!(check(&t, &v, &n).is_err());
         // Undersized RSA key stays in the set and fails closed at verify.
         let small = rsa_key(Some("k"), 1024);
-        let t = token("RS256", Some("k"), &claims_json("n"), |m| {
+        let t = token("RS256", Some("k"), &claims_json(&n), |m| {
             small.sign("RS256", m)
         });
         let v = verifier(jwks(&[&small.jwk]), all_algs());
         assert!(matches!(
-            sig_err(check(&t, &v, "n")),
+            sig_err(check(&t, &v, &n)),
             SignatureVerificationError::InvalidKey(_)
         ));
         // Key material that does not decode leaves the key unusable, not the set.
@@ -714,33 +720,34 @@ mod tests {
         j["n"] = "***".into();
         let v = verifier(jwks(&[&j]), all_algs());
         assert!(matches!(
-            sig_err(check(&t, &v, "n")),
+            sig_err(check(&t, &v, &n)),
             SignatureVerificationError::InvalidKey(_)
         ));
     }
 
     #[test]
     fn claims_checks_still_apply() {
+        let n = fresh_nonce();
         let k = rsa_key(Some("k"), 2048);
         let sign = |c: &Value| token("RS256", Some("k"), c, |m| k.sign("RS256", m));
         let v = verifier(jwks(&[&k.jwk]), all_algs());
         let now = Utc::now().timestamp();
-        let mut c = claims_json("n");
+        let mut c = claims_json(&n);
         c["exp"] = (now - 10).into();
-        assert!(check(&sign(&c), &v, "n").is_err(), "expired");
-        let mut c = claims_json("n");
+        assert!(check(&sign(&c), &v, &n).is_err(), "expired");
+        let mut c = claims_json(&n);
         c["iss"] = "https://evil.test".into();
-        assert!(check(&sign(&c), &v, "n").is_err(), "iss");
-        let mut c = claims_json("n");
+        assert!(check(&sign(&c), &v, &n).is_err(), "iss");
+        let mut c = claims_json(&n);
         c["aud"] = "someone-else".into();
-        assert!(check(&sign(&c), &v, "n").is_err(), "aud");
-        let mut c = claims_json("n");
+        assert!(check(&sign(&c), &v, &n).is_err(), "aud");
+        let mut c = claims_json(&n);
         c["aud"] = json!([CID, "untrusted"]);
-        assert!(check(&sign(&c), &v, "n").is_err(), "extra audience");
-        let mut c = claims_json("n");
+        assert!(check(&sign(&c), &v, &n).is_err(), "extra audience");
+        let mut c = claims_json(&n);
         c.as_object_mut().unwrap().remove("nonce");
-        assert!(check(&sign(&c), &v, "n").is_err(), "missing nonce");
-        assert!(check(&sign(&claims_json("n")), &v, "wrong").is_err());
+        assert!(check(&sign(&c), &v, &n).is_err(), "missing nonce");
+        assert!(check(&sign(&claims_json(&n)), &v, &fresh_nonce()).is_err());
     }
 
     fn claims_of(c: &Value, k: &TestKey, alg: &str) -> (CoreIdToken, OidcIdTokenVerifier<'static>) {
@@ -750,7 +757,9 @@ mod tests {
 
     #[test]
     fn at_hash_and_azp() {
-        let at = "access-token-value";
+        let n = fresh_nonce();
+        let at = fresh_nonce();
+        let at = at.as_str();
         let cid = ClientId::new(CID.into());
         let rs = CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256;
         let half = |h: Vec<u8>| B64U.encode(&h[..h.len() / 2]);
@@ -761,25 +770,25 @@ mod tests {
             check_at_hash_and_azp(&claims, alg, at, &cid)
         };
         // Absent: nothing to check.
-        assert_eq!(run(claims_json("n"), &rs), Ok(()));
+        assert_eq!(run(claims_json(&n), &rs), Ok(()));
         // Present and right / wrong.
-        let mut c = claims_json("n");
+        let mut c = claims_json(&n);
         c["at_hash"] = half(jws::hash(JwsAlg::Rs256, at.as_bytes())).into();
         assert_eq!(run(c.clone(), &rs), Ok(()));
-        c["at_hash"] = half(jws::hash(JwsAlg::Rs256, b"other")).into();
+        c["at_hash"] = half(jws::hash(JwsAlg::Rs256, fresh_nonce().as_bytes())).into();
         assert_eq!(run(c.clone(), &rs), Err("at_hash mismatch"));
         // Full-width hash is not the left half.
         c["at_hash"] = B64U.encode(jws::hash(JwsAlg::Rs256, at.as_bytes())).into();
         assert_eq!(run(c, &rs), Err("at_hash mismatch"));
         // azp.
-        let mut c = claims_json("n");
+        let mut c = claims_json(&n);
         c["azp"] = CID.into();
         assert_eq!(run(c, &rs), Ok(()));
-        let mut c = claims_json("n");
+        let mut c = claims_json(&n);
         c["azp"] = "other-client".into();
         assert_eq!(run(c, &rs), Err("azp does not match client id"));
         // at_hash present but no access token: denied.
-        let mut c = claims_json("n");
+        let mut c = claims_json(&n);
         c["at_hash"] = half(jws::hash(JwsAlg::Rs256, b"")).into();
         let (t, v) = claims_of(&c, &k, "RS256");
         let claims = t.claims(&v, |_: Option<&Nonce>| Ok(())).unwrap().clone();
@@ -792,7 +801,7 @@ mod tests {
             (CoreJwsSigningAlgorithm::EcdsaP384Sha384, JwsAlg::Es384),
             (CoreJwsSigningAlgorithm::EdDsa, JwsAlg::EdDsa),
         ] {
-            let mut c = claims_json("n");
+            let mut c = claims_json(&n);
             c["at_hash"] = half(jws::hash(a, at.as_bytes())).into();
             assert_eq!(run(c, &alg), Ok(()));
         }
@@ -819,12 +828,12 @@ mod tests {
     #[test]
     fn jwk_parsing_ignores_private_and_symmetric_members() {
         let j: OidcJwk = serde_json::from_value(json!({
-            "kty": "oct", "k": "c2VjcmV0", "d": "c2VjcmV0", "kid": "x"}))
+            "kty": "oct", "k": B64U.encode(fresh_nonce()), "d": B64U.encode(fresh_nonce()), "kid": "x"}))
         .unwrap();
         let out = serde_json::to_value(&j).unwrap();
         assert!(out.get("k").is_none() && out.get("d").is_none());
         // new_symmetric carries no material and cannot verify.
-        let s = OidcJwk::new_symmetric(b"secret".to_vec());
+        let s = OidcJwk::new_symmetric(fresh_nonce().into_bytes());
         assert!(s
             .verify_signature(&CoreJwsSigningAlgorithm::HmacSha256, b"m", b"s")
             .is_err());
