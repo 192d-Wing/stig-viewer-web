@@ -2098,6 +2098,14 @@ fn hook_form_error(form: &HookForm) -> Option<&'static str> {
     None
 }
 
+/// Sends the create or update request for the webhook form.
+async fn save_hook(form: &HookForm) -> Result<(), String> {
+    let (path, method, body) = hook_request(form);
+    api_json::<Value, _>(&path, method, Some(&body))
+        .await
+        .map(|_| ())
+}
+
 #[function_component]
 fn WebhooksSection(props: &SectionProps) -> Html {
     let console = &props.console;
@@ -2132,19 +2140,18 @@ fn WebhooksSection(props: &SectionProps) -> Html {
         );
         Callback::from(move |_: MouseEvent| {
             let Some(form) = (*modal).clone() else { return };
+            // Client-side pre-check only; the server makes the final decision.
+            if let Some(msg) = hook_form_error(&form) {
+                error.set(Some(msg.to_string()));
+                return;
+            }
             let console = console.clone();
             let (modal, submitting, error) = (modal.clone(), submitting.clone(), error.clone());
             spawn_local(async move {
                 submitting.set(true);
                 error.set(None);
-                if let Some(msg) = hook_form_error(&form) {
-                    error.set(Some(msg.to_string()));
-                    submitting.set(false);
-                    return;
-                }
-                let (path, method, body) = hook_request(&form);
-                match api_json::<Value, _>(&path, method, Some(&body)).await {
-                    Ok(_) => {
+                match save_hook(&form).await {
+                    Ok(()) => {
                         modal.set(None);
                         console.refresh().await;
                     }
