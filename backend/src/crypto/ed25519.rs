@@ -41,10 +41,11 @@ pub enum VerifyError {
     Invalid,
 }
 
-/// Verify `sig` over `msg` against a raw 32-byte public key. Only for the
-/// server's own pinned key, never an attacker-supplied one: aws-lc rejects
-/// non-canonical S but is not dalek's `verify_strict` (no small-order or
-/// mixed-order key rejection).
+/// Verify `sig` over `msg` against a raw 32-byte public key. For the server's
+/// own pinned key and for IdP JWKS keys (a trust anchor fetched from the
+/// configured IdP over TLS), never a key taken from the message being checked:
+/// aws-lc rejects non-canonical S but is not dalek's `verify_strict` (no
+/// small-order or mixed-order key rejection).
 pub fn verify(public: &[u8; 32], msg: &[u8], sig: &[u8]) -> Result<(), VerifyError> {
     if sig.len() != 64 {
         return Err(VerifyError::BadLength);

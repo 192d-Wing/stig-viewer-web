@@ -12,8 +12,8 @@ yanked = "deny"
 # Every entry needs a reason and a review date. Fix what can be fixed with a
 # lock-file bump instead of listing it here.
 ignore = [
-  { id = "RUSTSEC-2023-0071", reason = "Reviewed 2026-11-23. rsa (Marvin timing attack on private-key operations) is in the graph only via openidconnect, which uses it to verify ID-token signatures with public keys; no RSA private key is ever handled by this crate. No fixed release exists." },
-  { id = "RUSTSEC-2026-0387", reason = "Reviewed 2026-11-23. crypto-bigint 0.5.5 timing issues; reachable only via p256/p384 inside openidconnect, which uses them to verify ECDSA ID-token signatures with public keys and holds no secret integers. Fix is a breaking upgrade (0.7.6) inside RustCrypto; revisit when openidconnect moves, by 2027-02-23." },
+  { id = "RUSTSEC-2023-0071", reason = "Reviewed 2026-11-27. rsa (Marvin timing attack on private-key operations) is linked only because openidconnect depends on it unconditionally; since #220 item 1 no code path calls it, because ID tokens are verified by aws-lc-rs through crate::crypto. It is also a dev-dependency, for test key generation. No RSA private key is handled by the running service. No fixed release exists." },
+  { id = "RUSTSEC-2026-0387", reason = "Reviewed 2026-11-27. crypto-bigint 0.5.5 timing issues; linked only via p256/p384 under openidconnect, which depends on them unconditionally. Since #220 item 1 no code path calls them, because ID tokens are verified by aws-lc-rs through crate::crypto. Fix is a breaking upgrade (0.7.6) inside RustCrypto; revisit when openidconnect moves, by 2027-02-27." },
   { id = "RUSTSEC-2026-0543", reason = "Reviewed 2026-11-23. chrono is flagged unmaintained, with no safe upgrade available. It is used for timestamps and sqlx/serde integration across the backend; replacing it is a separate piece of work. Revisit by 2027-02-23." },
 ]
 

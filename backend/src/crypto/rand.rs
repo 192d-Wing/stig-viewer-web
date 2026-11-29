@@ -18,6 +18,15 @@ pub fn fill(buf: &mut [u8]) -> Result<(), RandError> {
     SystemRandom::new().fill(buf).map_err(|_| RandError)
 }
 
+/// `n_bytes` of DRBG output as unpadded base64url (OAuth state, nonce, PKCE
+/// verifier). 32 bytes gives a 43-character token.
+pub fn url_token(n_bytes: usize) -> Result<String, RandError> {
+    use base64::Engine;
+    let mut b = vec![0u8; n_bytes];
+    fill(&mut b)?;
+    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b))
+}
+
 /// Fallible v4 UUID (version and variant bits set by `uuid`).
 pub fn try_uuid_v4() -> Result<uuid::Uuid, RandError> {
     let mut b = [0u8; 16];
@@ -46,6 +55,17 @@ mod tests {
         assert_eq!(u.get_version_num(), 4);
         assert_eq!(u.get_variant(), uuid::Variant::RFC4122);
         assert_ne!(u, uuid_v4());
+    }
+
+    #[test]
+    fn url_token_length_and_uniqueness() {
+        let a = url_token(32).unwrap();
+        assert_eq!(a.len(), 43);
+        assert!(a
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'));
+        assert_ne!(a, url_token(32).unwrap());
+        assert_eq!(url_token(0).unwrap(), "");
     }
 
     #[test]

@@ -8,6 +8,11 @@ use aws_lc_rs::signature::{
 use x509_parser::prelude::{FromDer, SubjectPublicKeyInfo};
 use x509_parser::public_key::PublicKey;
 
+/// Smallest RSA modulus accepted for any signature verification (SAML, OIDC).
+pub const MIN_RSA_BITS: usize = 2048;
+/// Largest RSA modulus AWS-LC's `*_2048_8192_*` verifiers accept.
+pub const MAX_RSA_BITS: usize = 8192;
+
 /// Exact bit length of a DER INTEGER modulus. Rejects empty, negative and
 /// non-minimal (zero-padded beyond the single sign byte) encodings, so a padded
 /// small modulus cannot pass a size gate. (x509-parser's `key_size()` is a
