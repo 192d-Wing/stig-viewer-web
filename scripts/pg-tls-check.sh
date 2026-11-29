@@ -92,11 +92,12 @@ PG_IMAGE=$(compose_image postgres)
 note "generating certificates in a private temporary directory"
 cd "$dir"
 new_ca() { # name
-  openssl ecparam -name secp384r1 -genkey -noout -out "$1.key.sec1" 2>/dev/null
-  openssl pkcs8 -topk8 -nocrypt -in "$1.key.sec1" -out "$1.key" 2>/dev/null
-  openssl req -x509 -new -key "$1.key" -sha384 -days 2 -subj "/CN=svw-pgtls $1" \
+  local name="$1"
+  openssl ecparam -name secp384r1 -genkey -noout -out "$name.key.sec1" 2>/dev/null
+  openssl pkcs8 -topk8 -nocrypt -in "$name.key.sec1" -out "$name.key" 2>/dev/null
+  openssl req -x509 -new -key "$name.key" -sha384 -days 2 -subj "/CN=svw-pgtls $name" \
     -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign" \
-    -out "$1.crt" 2>/dev/null
+    -out "$name.crt" 2>/dev/null
 }
 new_leaf() { # name, subject CN, signing CA, extra ext file content
   local name="$1" cn="$2" ca="$3" ext="$4"
