@@ -54,7 +54,7 @@ const ALG_SHA512: &str = "http://www.w3.org/2001/04/xmlenc#sha512";
 const MAX_PREFIX_LIST: usize = 16;
 
 /// Smallest RSA modulus accepted for the IdP key.
-const MIN_RSA_BITS: usize = 2048;
+use crate::crypto::rsa::MIN_RSA_BITS;
 
 /// Supported SignatureMethod URIs: the single dispatch point for signing algorithms.
 /// Every variant is RSA PKCS#1 v1.5; the variant names the hash.

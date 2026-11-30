@@ -1,0 +1,23 @@
+# OIDC state, nonce and PKCE come from crate::crypto (AWS-LC DRBG and SHA-256),
+# and ID tokens are verified by crate::api::oidc_jwk on AWS-LC (#220 item 1).
+# openidconnect's own helpers and key types run on RustCrypto, outside the FIPS
+# module, so they are banned.
+disallowed-methods = [
+    { path = "oauth2::CsrfToken::new_random", reason = "RNG outside the FIPS module (#220); use crypto::rand::url_token" },
+    { path = "openidconnect::Nonce::new_random", reason = "RNG outside the FIPS module (#220); use crypto::rand::url_token" },
+    { path = "oauth2::PkceCodeChallenge::new_random_sha256", reason = "RNG and SHA-256 outside the FIPS module (#220); use crypto::rand::url_token and crypto::jws::pkce_s256_challenge" },
+    { path = "oauth2::CsrfToken::new_random_len", reason = "RNG outside the FIPS module (#220); use crypto::rand::url_token" },
+    { path = "openidconnect::Nonce::new_random_len", reason = "RNG outside the FIPS module (#220); use crypto::rand::url_token" },
+    { path = "oauth2::PkceCodeChallenge::new_random_sha256_len", reason = "RNG and SHA-256 outside the FIPS module (#220); use crypto::rand::url_token and crypto::jws::pkce_s256_challenge" },
+    { path = "openidconnect::IdTokenVerifier::new_confidential_client", reason = "would let HS* tokens verify with the client secret (#220); use new_public_client" },
+    { path = "openidconnect::IdTokenVerifier::insecure_disable_signature_check", reason = "skips ID-token signature verification (#220)" },
+    { path = "openidconnect::IdTokenVerifier::allow_any_alg", reason = "bypasses the ID-token algorithm allow-list (#220); use set_allowed_algs" },
+    { path = "oauth2::PkceCodeChallenge::from_code_verifier_sha256", reason = "SHA-256 outside the FIPS module (#220); use crypto::jws::pkce_s256_challenge" },
+]
+disallowed-types = [
+    { path = "openidconnect::core::CoreJsonWebKey", reason = "verifies with RustCrypto (#220); use api::oidc_jwk::OidcJwk" },
+    { path = "openidconnect::core::CoreJsonWebKeySet", reason = "uses CoreJsonWebKey (#220); use api::oidc_jwk::OidcJwks" },
+    { path = "openidconnect::core::CoreIdTokenVerifier", reason = "uses CoreJsonWebKey (#220); use api::oidc_jwk::OidcIdTokenVerifier" },
+    { path = "openidconnect::core::CoreClient", reason = "uses CoreJsonWebKey (#220); use api::oidc_jwk::OidcClient" },
+    { path = "openidconnect::core::CoreProviderMetadata", reason = "uses CoreJsonWebKey (#220); use api::oidc_jwk::OidcProviderMetadata" },
+]

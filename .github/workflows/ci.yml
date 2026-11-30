@@ -100,11 +100,19 @@ jobs:
           tree=$(cargo tree --locked -e normal --prefix none)
           ! grep -E '^ring v' <<<"$tree"
       # RustCrypto stays in the graph via openidconnect and sqlx, but this crate
-      # must not call it directly: application crypto goes through src/crypto.
+      # must not call it directly: application crypto goes through src/crypto
+      # (ID tokens are verified by api/oidc_jwk.rs on crypto::jws, #220).
       - name: Check the backend has no direct RustCrypto dependency
         run: |
           tree=$(cargo tree --locked -e normal --depth 1)
           ! grep -E ' (sha2|hmac|rsa|ed25519-dalek) v' <<<"$tree"
+      # Backstop for backend/clippy.toml: if a disallowed path there stops
+      # resolving, clippy goes quiet. Comment lines are ignored (#220).
+      - name: Check the backend avoids openidconnect crypto helpers
+        working-directory: .
+        run: |
+          hits=$(grep -rnE 'new_random|PkceCodeChallenge::|CoreJsonWebKey(Set)?([^A-Za-z]|$)|insecure_disable_signature_check|allow_any_alg' backend/src | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//' || true)
+          if [ -n "$hits" ]; then echo "$hits"; exit 1; fi
       # sqlx::test creates a throwaway database per test, so the user must be
       # allowed to CREATE DATABASE (the image's POSTGRES_USER is a superuser).
       # The server lives only for this job, listens on loopback only, and gets

@@ -4,17 +4,19 @@
 //! module is linked and reports FIPS mode. The AWS-LC-FIPS 4.x module as a
 //! whole is pending CMVP validation (in process, no certificate claimed); the
 //! per-algorithm list below is an additional gate. The application's own
-//! Ed25519, HMAC-SHA-256, SHA-2, SAML RSA verification and session/identifier
-//! RNG run in the module (`crate::crypto`, #65), as does outbound TLS (rustls on
+//! Ed25519, HMAC-SHA-256, SHA-2, SAML RSA verification, OIDC ID-token signature
+//! verification (RS256, PS256, ES256, ES384, EdDSA), OAuth state/nonce/PKCE and
+//! session/identifier RNG run in the module (`crate::crypto`, #65), as does outbound TLS (rustls on
 //! AWS-LC, `crypto::tls`, #215). ML-DSA-87 (hybrid signing, #66-#69) runs in
 //! the module too but stays a pending algorithm: a build with
 //! `SIGNING_MLDSA87_KEY_B64` set refuses to start unless `ML-DSA-87` is listed
 //! in `STIG_FIPS_PENDING_ALGS` (`FipsPolicy::require`); no validation of it is
-//! claimed. OIDC ID-token verification and state/nonce (openidconnect,
-//! RustCrypto) and Postgres SCRAM do not run in the module; see
-//! [`OUTSIDE_MODULE`]. The Postgres TLS transport does run in the module
-//! (sqlx on rustls/AWS-LC); `postgres-scram` applies only when the server asks
-//! for password authentication, which client-certificate auth avoids.
+//! claimed. Postgres SCRAM (sqlx) does not run in the module; see
+//! [`OUTSIDE_MODULE`]. RustCrypto crates stay linked through openidconnect but
+//! no code path calls them (#220 item 1). The Postgres TLS transport does run
+//! in the module (sqlx on rustls/AWS-LC); `postgres-scram` applies only when
+//! the server asks for password authentication, which client-certificate auth
+//! avoids.
 //!
 //! `STIG_REQUIRE_FIPS` makes a non-`fips` build refuse to start. One
 //! `system.fips_policy` audit event is written at server startup.
@@ -39,8 +41,7 @@ pub const POLICY_ACTION: &str = "system.fips_policy";
 /// Crypto that still runs outside the FIPS module even in a `fips` build.
 /// `postgres-scram` only applies when the server asks for password auth;
 /// client-certificate auth (`docs/deployment.md`) avoids it.
-pub const OUTSIDE_MODULE: [&str; 3] =
-    ["oidc-id-token-verify", "oidc-state-nonce", "postgres-scram"];
+pub const OUTSIDE_MODULE: [&str; 1] = ["postgres-scram"];
 
 /// Bound on the startup audit write, so a hung pool cannot stall startup.
 const POLICY_EVENT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -290,7 +291,7 @@ pub fn startup_guard() -> Result<FipsStartup> {
         );
         tracing::warn!(
             outside_module = ?OUTSIDE_MODULE,
-            "OIDC ID-token verification and state/nonce, and Postgres SCRAM (only if the server asks for a password) do not use the FIPS module; this is not a compliance claim"
+            "Postgres SCRAM (only if the server asks for a password) does not use the FIPS module; this is not a compliance claim"
         );
     } else {
         tracing::info!(require_fips = false, "FIPS mode: not compiled in");
@@ -559,17 +560,17 @@ mod tests {
         let s = guard(false, None, None, || Ok(())).unwrap();
         assert_eq!(
             s.audit_detail(),
-            json!({"fipsCompiled": false, "fipsModeActive": false, "requireFips": false, "appCryptoInModule": false, "cryptoOutsideModule": ["oidc-id-token-verify", "oidc-state-nonce", "postgres-scram"], "tlsKxGroups": all_groups, "pendingAlgs": []})
+            json!({"fipsCompiled": false, "fipsModeActive": false, "requireFips": false, "appCryptoInModule": false, "cryptoOutsideModule": ["postgres-scram"], "tlsKxGroups": all_groups, "pendingAlgs": []})
         );
         let s = guard(false, None, Some("ML-DSA-87"), || Ok(())).unwrap();
         assert_eq!(
             s.audit_detail(),
-            json!({"fipsCompiled": false, "fipsModeActive": false, "requireFips": false, "appCryptoInModule": false, "cryptoOutsideModule": ["oidc-id-token-verify", "oidc-state-nonce", "postgres-scram"], "tlsKxGroups": all_groups, "pendingAlgs": ["ML-DSA-87"]})
+            json!({"fipsCompiled": false, "fipsModeActive": false, "requireFips": false, "appCryptoInModule": false, "cryptoOutsideModule": ["postgres-scram"], "tlsKxGroups": all_groups, "pendingAlgs": ["ML-DSA-87"]})
         );
         let s = guard(true, Some("1"), Some("X25519MLKEM768,ml-dsa-87"), || Ok(())).unwrap();
         assert_eq!(
             s.audit_detail(),
-            json!({"fipsCompiled": true, "fipsModeActive": true, "requireFips": true, "appCryptoInModule": cfg!(feature = "fips"), "cryptoOutsideModule": ["oidc-id-token-verify", "oidc-state-nonce", "postgres-scram"], "tlsKxGroups": hybrid_only, "pendingAlgs": ["ML-DSA-87", "X25519MLKEM768"]})
+            json!({"fipsCompiled": true, "fipsModeActive": true, "requireFips": true, "appCryptoInModule": cfg!(feature = "fips"), "cryptoOutsideModule": ["postgres-scram"], "tlsKxGroups": hybrid_only, "pendingAlgs": ["ML-DSA-87", "X25519MLKEM768"]})
         );
     }
 
@@ -585,7 +586,7 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .len(),
-            3
+            1
         );
     }
 
