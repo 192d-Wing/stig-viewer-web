@@ -11,10 +11,14 @@ async function ensureUser(request, name) {
   return (await res.json()).id;
 }
 
-async function createWebhook(request, asUser, { name, url, secret, kinds = ["assigned"] }) {
+async function createWebhook(
+  request,
+  asUser,
+  { name, url, secret, kinds = ["assigned"], signatureVersions },
+) {
   const res = await request.post(`${BACKEND}/api/webhooks`, {
     headers: { "X-User-Id": asUser, "Content-Type": "application/json" },
-    data: { name, url, secret, kinds },
+    data: { name, url, secret, kinds, signatureVersions },
   });
   expect(res.status()).toBe(201);
   return res.json();
@@ -71,6 +75,7 @@ test.describe("Webhook receiver verifier docs", () => {
     expect(body.url).toBe(url);
     expect(body.headerName).toBe("X-Webhook-Signature");
     expect(body.headerNameV2).toBe("X-Webhook-Signature-V2");
+    expect(body.signatureVersions).toBe("all");
     expect(typeof body.samplePayload).toBe("string");
     expect(body.samplePayload.length).toBeGreaterThan(0);
 
@@ -151,6 +156,58 @@ test.describe("Webhook receiver verifier docs", () => {
     expect(body.snippets.node).toContain("WEBHOOK_SECRET");
     expect(body.snippets.python).not.toContain(secret);
     expect(body.snippets.node).not.toContain(secret);
+    expect(JSON.stringify(body)).not.toContain(secret);
+  });
+
+  test("API: V3-only webhook recipe has only the timestamp and V3 pair", async ({
+    request,
+  }) => {
+    await ensureUser(request, "alice");
+    await setUserRole("alice", "admin");
+    const secret = crypto.randomBytes(48).toString("base64"); // 64 bytes
+    const hook = await createWebhook(request, "alice", {
+      name: "v3-only-hook",
+      url: "https://example.invalid/incoming/v3",
+      secret,
+      signatureVersions: "v3",
+    });
+    const res = await request.get(
+      `${BACKEND}/api/webhooks/${hook.id}/verify-recipe`,
+      { headers: { "X-User-Id": "alice" } },
+    );
+    expect(res.status()).toBe(200);
+    const body = await res.json();
+    expect(body.signatureVersions).toBe("v3");
+    expect(body.headerName).toBeUndefined();
+    expect(body.headerNameV2).toBeUndefined();
+    expect(body.headerNameV3).toBe("X-Webhook-Signature-V3");
+    expect(body.snippets.curl).toContain("X-Webhook-Timestamp:");
+    expect(body.snippets.curl).toContain("X-Webhook-Signature-V3:");
+    expect(body.snippets.curl).not.toContain("sha256=");
+    expect(body.snippets.curl).not.toContain("Signature-V2");
+    for (const snip of [body.snippets.python, body.snippets.node]) {
+      expect(snip).not.toContain("sha256");
+      expect(snip).not.toContain("HEADER_V2");
+    }
+    expect(body.snippets.python).not.toContain("verify_v2");
+    expect(body.snippets.node).not.toContain("verifyV2");
+
+    const tsMatch = body.snippets.curl.match(/X-Webhook-Timestamp: ([1-9][0-9]*)/);
+    const sigMatch = body.snippets.curl.match(
+      /X-Webhook-Signature-V3: (sha384=[0-9a-f]{96})/,
+    );
+    expect(tsMatch).not.toBeNull();
+    expect(sigMatch).not.toBeNull();
+    const harness =
+      body.snippets.node +
+      `\nprocess.stdout.write(verifyV3(Buffer.from(${JSON.stringify(
+        body.samplePayload,
+      )}), ${JSON.stringify(tsMatch[1])}, ${JSON.stringify(sigMatch[1])}) ? "ok" : "rejected");\n`;
+    const out = execFileSync(process.execPath, ["-e", harness], {
+      env: { ...process.env, WEBHOOK_SECRET: secret },
+      encoding: "utf8",
+    });
+    expect(out).toBe("ok");
     expect(JSON.stringify(body)).not.toContain(secret);
   });
 
