@@ -1,3 +1,7 @@
+use crate::api::oidc_jwk::{
+    check_at_hash_and_azp, negotiate_algs, OidcClient, OidcIdTokenVerifier, OidcJwks,
+    OidcProviderMetadata,
+};
 use crate::db_notice::LoginBinding;
 use anyhow::{Context, Result};
 use axum::{
@@ -9,14 +13,11 @@ use axum::{
 };
 use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
 use chrono::{DateTime, Duration, Utc};
+use openidconnect::OAuth2TokenResponse as _;
 use openidconnect::{
-    core::{
-        CoreAuthenticationFlow, CoreClient, CoreIdTokenVerifier, CoreJsonWebKeySet,
-        CoreProviderMetadata,
-    },
-    reqwest, AuthorizationCode, ClientId, ClientSecret, CsrfToken, EndpointMaybeSet,
-    EndpointNotSet, EndpointSet, IssuerUrl, Nonce, PkceCodeChallenge, PkceCodeVerifier,
-    RedirectUrl, Scope, TokenResponse,
+    core::{CoreAuthenticationFlow, CoreJwsSigningAlgorithm},
+    reqwest, AuthorizationCode, ClientId, ClientSecret, CsrfToken, IssuerUrl, Nonce,
+    PkceCodeVerifier, RedirectUrl, Scope, TokenResponse,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -36,15 +37,8 @@ pub struct AuthUser {
     pub role: String,
 }
 
-/// Discovered + configured OIDC client. Built once at startup.
-pub type OidcClient = CoreClient<
-    EndpointSet,      // HasAuthUrl
-    EndpointNotSet,   // HasDeviceAuthUrl
-    EndpointNotSet,   // HasIntrospectionUrl
-    EndpointNotSet,   // HasRevocationUrl
-    EndpointMaybeSet, // HasTokenUrl
-    EndpointMaybeSet, // HasUserInfoUrl
->;
+// `OidcClient` (discovered + configured client, built once at startup) lives
+// in `api::oidc_jwk` with the key type whose signature checks run on AWS-LC.
 
 #[derive(Clone)]
 pub struct OidcContext {
@@ -53,9 +47,11 @@ pub struct OidcContext {
     pub public_auth_base: String, // e.g. http://localhost:8081  (for browser redirect rewrite)
     pub internal_issuer: String, // e.g. http://keycloak:8081/realms/stig-viewer  (used for discovery)
     pub public_issuer: String, // e.g. http://localhost:8081/realms/stig-viewer  (what tokens actually carry as iss)
-    pub jwks: CoreJsonWebKeySet,
+    pub jwks: OidcJwks,
+    /// ID-token algorithms to accept: the app's accepted set intersected with
+    /// what the IdP advertises (never empty).
+    pub allowed_algs: Vec<CoreJwsSigningAlgorithm>,
     pub client_id: ClientId,
-    pub client_secret: ClientSecret,
     pub frontend_url: String,
     pub allow_test_auth_header: bool,
 }
@@ -98,7 +94,7 @@ pub async fn build_oidc_context(env: &OidcEnv) -> Result<OidcContext> {
         .build()
         .context("Build reqwest client for OIDC")?;
 
-    let provider_metadata = CoreProviderMetadata::discover_async(
+    let provider_metadata = OidcProviderMetadata::discover_async(
         IssuerUrl::new(env.internal_issuer_url.clone())?,
         &http,
     )
@@ -106,13 +102,15 @@ pub async fn build_oidc_context(env: &OidcEnv) -> Result<OidcContext> {
     .context("OIDC discovery failed")?;
 
     let jwks = provider_metadata.jwks().clone();
+    let allowed_algs = negotiate_algs(provider_metadata.id_token_signing_alg_values_supported())
+        .map_err(anyhow::Error::msg)?;
 
     let client_id = ClientId::new(env.client_id.clone());
     let client_secret = ClientSecret::new(env.client_secret.clone());
-    let client = CoreClient::from_provider_metadata(
+    let client = OidcClient::from_provider_metadata(
         provider_metadata,
         client_id.clone(),
-        Some(client_secret.clone()),
+        Some(client_secret),
     )
     .set_redirect_uri(RedirectUrl::new(env.redirect_uri.clone())?);
 
@@ -136,8 +134,8 @@ pub async fn build_oidc_context(env: &OidcEnv) -> Result<OidcContext> {
         internal_issuer: env.internal_issuer_url.clone(),
         public_issuer,
         jwks,
+        allowed_algs,
         client_id,
-        client_secret,
         frontend_url: env.frontend_url.clone(),
         allow_test_auth_header: env.allow_test_auth_header,
     })
@@ -266,19 +264,31 @@ pub async fn login_handler(
             &ip,
         ));
     }
-    let (pkce_challenge, pkce_verifier) = PkceCodeChallenge::new_random_sha256();
+    // State, nonce and PKCE verifier come from the module DRBG (#220 item 1);
+    // a DRBG failure ends the login, there is no fallback source.
+    let rng_fail = |e: crate::crypto::rand::RandError| {
+        tracing::error!("OIDC login: {e}");
+        StatusCode::INTERNAL_SERVER_ERROR
+    };
+    let csrf_token = CsrfToken::new(crate::crypto::rand::url_token(32).map_err(rng_fail)?);
+    let nonce = Nonce::new(crate::crypto::rand::url_token(32).map_err(rng_fail)?);
+    let pkce_verifier =
+        PkceCodeVerifier::new(crate::crypto::rand::url_token(32).map_err(rng_fail)?);
+    let pkce_challenge = crate::crypto::jws::pkce_s256_challenge(pkce_verifier.secret());
 
-    let (mut auth_url, csrf_token, nonce) = oidc
+    let (state_for_url, nonce_for_url) = (csrf_token.clone(), nonce.clone());
+    let (mut auth_url, _, _) = oidc
         .client
         .authorize_url(
             CoreAuthenticationFlow::AuthorizationCode,
-            CsrfToken::new_random,
-            Nonce::new_random,
+            move || state_for_url,
+            move || nonce_for_url,
         )
         .add_scope(Scope::new("openid".into()))
         .add_scope(Scope::new("email".into()))
         .add_scope(Scope::new("profile".into()))
-        .set_pkce_challenge(pkce_challenge)
+        .add_extra_param("code_challenge", pkce_challenge)
+        .add_extra_param("code_challenge_method", "S256")
         .url();
 
     // Rewrite the auth-endpoint origin from the docker-internal hostname
@@ -359,19 +369,53 @@ pub(crate) async fn finish_callback(
     })?;
     let verifier_issuer = IssuerUrl::new(oidc.public_issuer.clone())
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let id_token_verifier = CoreIdTokenVerifier::new_confidential_client(
+    // A public-client verifier on purpose: HS* tokens are refused outright
+    // ("symmetric signatures are disallowed"), so the client secret is never a
+    // verification key. Signatures are checked by `OidcJwk` on AWS-LC.
+    let id_token_verifier = OidcIdTokenVerifier::new_public_client(
         oidc.client_id.clone(),
-        oidc.client_secret.clone(),
         verifier_issuer,
         oidc.jwks.clone(),
-    );
+    )
+    .set_allowed_algs(oidc.allowed_algs.clone());
+    let expected_nonce = claim.nonce;
     let claims = id_token
-        .claims(&id_token_verifier, &Nonce::new(claim.nonce))
+        .claims(&id_token_verifier, move |n: Option<&Nonce>| match n {
+            None => Err("missing nonce claim".to_string()),
+            Some(n)
+                if crate::crypto::jws::ct_eq(n.secret().as_bytes(), expected_nonce.as_bytes()) =>
+            {
+                Ok(())
+            }
+            Some(_) => Err("nonce mismatch".to_string()),
+        })
         .map_err(|e| {
             tracing::error!("ID token validation failed: {e:#}");
             deny("id_token");
             StatusCode::UNAUTHORIZED
         })?;
+    // `at_hash` and `azp`, when present (OIDC Core 3.1.3.6, 3.1.3.7 step 5);
+    // openidconnect leaves both unchecked.
+    let signing_alg = id_token.signing_alg().map_err(|e| {
+        tracing::error!("ID token algorithm unavailable: {e:#}");
+        deny("id_token");
+        StatusCode::UNAUTHORIZED
+    })?;
+    check_at_hash_and_azp(
+        claims,
+        signing_alg,
+        token_response.access_token().secret(),
+        &oidc.client_id,
+    )
+    .map_err(|why| {
+        tracing::error!("ID token validation failed: {why}");
+        deny(if why.starts_with("azp") {
+            "id_token_azp"
+        } else {
+            "id_token_at_hash"
+        });
+        StatusCode::UNAUTHORIZED
+    })?;
 
     let sub = claims.subject().to_string();
     let email = claims.email().map(|e| e.to_string()).unwrap_or_default();
@@ -1025,11 +1069,10 @@ mod callback_flow_tests {
     use super::*;
     use crate::api::saml_verify::fixtures::key;
     use crate::db_notice::{claim_oidc, consume_ack, insert_ack, OidcClaim};
+    use aws_lc_rs::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
     use axum::routing::post;
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64U, Engine as _};
-    use openidconnect::core::{
-        CoreJwsSigningAlgorithm, CoreResponseType, CoreSubjectIdentifierType,
-    };
+    use openidconnect::core::{CoreResponseType, CoreSubjectIdentifierType};
     use openidconnect::{AuthUrl, JsonWebKeySetUrl, ResponseTypes, TokenUrl};
     use rsa::{
         pkcs1v15::SigningKey,
@@ -1043,30 +1086,86 @@ mod callback_flow_tests {
     static NONCE: std::sync::LazyLock<String> =
         std::sync::LazyLock::new(|| crate::crypto::rand::uuid_v4().to_string());
 
-    fn jwks() -> CoreJsonWebKeySet {
+    /// Per-run client secret shared by the mock client and the HS256 forgery.
+    static CLIENT_SECRET: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| crate::crypto::rand::url_token(24).unwrap());
+
+    /// Per-run P-256 key published in the JWKS next to the RSA one.
+    static EC: std::sync::LazyLock<EcdsaKeyPair> = std::sync::LazyLock::new(|| {
+        EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap()
+    });
+
+    fn jwks() -> OidcJwks {
         let pk = key().1.to_public_key();
+        let pt = EC.public_key().as_ref().to_vec();
         serde_json::from_value(serde_json::json!({"keys": [{
             "kty": "RSA", "use": "sig", "alg": "RS256", "kid": "k1",
             "n": B64U.encode(pk.n().to_bytes_be()),
             "e": B64U.encode(pk.e().to_bytes_be()),
+        }, {
+            "kty": "EC", "use": "sig", "crv": "P-256", "kid": "ec1",
+            "x": B64U.encode(&pt[1..33]),
+            "y": B64U.encode(&pt[33..]),
         }]}))
         .unwrap()
     }
 
-    fn id_token(nonce: &str, tamper: bool) -> String {
-        let head = B64U.encode(r#"{"alg":"RS256","kid":"k1","typ":"JWT"}"#);
+    fn claims_for(nonce: &str) -> String {
         let now = Utc::now().timestamp();
-        let claims = serde_json::json!({
+        serde_json::json!({
             "iss": ISS, "sub": "sub-alice-0001", "aud": "cid", "exp": now + 600, "iat": now,
             "nonce": nonce, "email": "alice@example.com", "preferred_username": "alice",
-        });
-        let signing_input = format!("{head}.{}", B64U.encode(claims.to_string()));
+        })
+        .to_string()
+    }
+
+    /// RS256 ID token for key `k1`; `tamper` flips a signature byte.
+    fn id_token(nonce: &str, tamper: bool) -> String {
+        let head = B64U.encode(r#"{"alg":"RS256","kid":"k1","typ":"JWT"}"#);
+        let signing_input = format!("{head}.{}", B64U.encode(claims_for(nonce)));
         let sig = SigningKey::<Sha256>::new(key().1.clone()).sign(signing_input.as_bytes());
         let mut sig = sig.to_bytes().to_vec();
         if tamper {
             sig[0] ^= 0xff;
         }
         format!("{signing_input}.{}", B64U.encode(sig))
+    }
+
+    /// RS256 ID token for `k1` with extra claims merged in (`azp`, `at_hash`).
+    fn id_token_extra(nonce: &str, extra: serde_json::Value) -> String {
+        let mut c: serde_json::Value = serde_json::from_str(&claims_for(nonce)).unwrap();
+        for (k, v) in extra.as_object().unwrap() {
+            c[k] = v.clone();
+        }
+        let head = B64U.encode(r#"{"alg":"RS256","kid":"k1","typ":"JWT"}"#);
+        let input = format!("{head}.{}", B64U.encode(c.to_string()));
+        let sig = SigningKey::<Sha256>::new(key().1.clone()).sign(input.as_bytes());
+        format!("{input}.{}", B64U.encode(sig.to_bytes()))
+    }
+
+    /// ES256 ID token for key `ec1`.
+    fn id_token_es256(nonce: &str) -> String {
+        let head = B64U.encode(r#"{"alg":"ES256","kid":"ec1","typ":"JWT"}"#);
+        let signing_input = format!("{head}.{}", B64U.encode(claims_for(nonce)));
+        let sig = EC
+            .sign(
+                &aws_lc_rs::rand::SystemRandom::new(),
+                signing_input.as_bytes(),
+            )
+            .unwrap();
+        format!("{signing_input}.{}", B64U.encode(sig.as_ref()))
+    }
+
+    /// HS256 token keyed with the client secret, and an unsigned `none` token.
+    fn id_token_hs256_and_none(nonce: &str) -> [String; 2] {
+        let secret = &*CLIENT_SECRET;
+        let claims = B64U.encode(claims_for(nonce));
+        let head = B64U.encode(r#"{"alg":"HS256","kid":"k1","typ":"JWT"}"#);
+        let input = format!("{head}.{claims}");
+        let mac = crate::crypto::hmac::hmac_sha256(secret.as_bytes(), input.as_bytes());
+        let hs = format!("{input}.{}", B64U.encode(mac));
+        let none = format!("{}.{claims}.", B64U.encode(r#"{"alg":"none","typ":"JWT"}"#));
+        [hs, none]
     }
 
     /// Stub token endpoint answering every POST with `status` and `body`.
@@ -1093,7 +1192,7 @@ mod callback_flow_tests {
     }
 
     fn ctx(token_addr: std::net::SocketAddr) -> OidcContext {
-        let meta = CoreProviderMetadata::new(
+        let meta = OidcProviderMetadata::new(
             IssuerUrl::new(ISS.into()).unwrap(),
             AuthUrl::new("https://idp.test/auth".into()).unwrap(),
             JsonWebKeySetUrl::new("https://idp.test/jwks".into()).unwrap(),
@@ -1106,12 +1205,9 @@ mod callback_flow_tests {
             TokenUrl::new(format!("http://{token_addr}/token")).unwrap(),
         ));
         let client_id = ClientId::new("cid".into());
-        let client_secret = ClientSecret::new("secret".into());
-        let client = CoreClient::from_provider_metadata(
-            meta,
-            client_id.clone(),
-            Some(client_secret.clone()),
-        );
+        let client_secret = ClientSecret::new(CLIENT_SECRET.clone());
+        let client =
+            OidcClient::from_provider_metadata(meta, client_id.clone(), Some(client_secret));
         OidcContext {
             client: Arc::new(client),
             http: crate::crypto::tls::http_client_builder()
@@ -1122,8 +1218,12 @@ mod callback_flow_tests {
             internal_issuer: ISS.into(),
             public_issuer: ISS.into(),
             jwks: jwks(),
+            allowed_algs: crate::api::oidc_jwk::negotiate_algs(&[
+                CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256,
+                CoreJwsSigningAlgorithm::EcdsaP256Sha256,
+            ])
+            .unwrap(),
             client_id,
-            client_secret,
             frontend_url: "http://localhost:5173".into(),
             allow_test_auth_header: false,
         }
@@ -1196,6 +1296,29 @@ mod callback_flow_tests {
             assert_eq!(run(a, c).await.err(), Some(StatusCode::UNAUTHORIZED));
             step("id_token");
         }
+        // `azp` for another client and a wrong `at_hash` have their own reasons.
+        for (extra, reason) in [
+            (serde_json::json!({"azp": "other-client"}), "id_token_azp"),
+            (
+                serde_json::json!({"at_hash": "AAAAAAAAAAAAAAAAAAAAAA"}),
+                "id_token_at_hash",
+            ),
+        ] {
+            let a = stub(200, token_resp(Some(id_token_extra(&NONCE, extra)))).await;
+            let c = claim(&pool).await;
+            cap.clear();
+            assert_eq!(run(a, c).await.err(), Some(StatusCode::UNAUTHORIZED));
+            step(reason);
+        }
+
+        // HS256 keyed with the client secret, and `none`: both refused.
+        for tok in id_token_hs256_and_none(&NONCE) {
+            let a = stub(200, token_resp(Some(tok))).await;
+            let c = claim(&pool).await;
+            cap.clear();
+            assert_eq!(run(a, c).await.err(), Some(StatusCode::UNAUTHORIZED));
+            step("id_token");
+        }
         let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions")
             .fetch_one(&pool)
             .await
@@ -1226,6 +1349,79 @@ mod callback_flow_tests {
         let ok: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_events WHERE action='auth.notice_ack' AND outcome='ok' AND user_id=$1")
             .bind(&uid).fetch_one(&pool).await.unwrap();
         assert_eq!(ok, 1);
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs Postgres (DATABASE_URL)"]
+    async fn login_redirect_carries_s256_challenge_of_the_stored_verifier(pool: PgPool) {
+        let id = crate::crypto::rand::uuid_v4().to_string();
+        insert_ack(
+            &pool,
+            &id,
+            crate::api::notice::USE_NOTICE_VERSION,
+            "",
+            "",
+            300,
+        )
+        .await
+        .unwrap();
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::COOKIE,
+            format!("{}={id}", crate::api::notice::ACK_COOKIE)
+                .parse()
+                .unwrap(),
+        );
+        let state = AppAuthState {
+            pool: Arc::new(pool.clone()),
+            oidc: ctx("127.0.0.1:9".parse().unwrap()),
+            tasks: crate::detached::Tracker::new(),
+        };
+        let (jar, redirect) = login_handler(
+            State(state),
+            HeaderMap::new(),
+            None,
+            CookieJar::from_headers(&h),
+        )
+        .await
+        .unwrap();
+        let loc = redirect.into_response();
+        let loc = loc.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .to_string();
+        let q: std::collections::HashMap<String, String> = url::Url::parse(&loc)
+            .unwrap()
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert_eq!(q["code_challenge_method"], "S256");
+        assert_eq!(q["response_type"], "code");
+        // 32 random bytes, unpadded base64url.
+        for k in ["state", "nonce"] {
+            assert_eq!(q[k].len(), 43, "{k}");
+        }
+        let ack = jar.get(STATE_COOKIE).unwrap().value().to_string();
+        let stored = claim_oidc(&pool, &ack, &q["state"]).await.unwrap().unwrap();
+        assert_eq!(stored.nonce, q["nonce"]);
+        assert_eq!(stored.pkce_verifier.len(), 43);
+        assert_eq!(
+            q["code_challenge"],
+            crate::crypto::jws::pkce_s256_challenge(&stored.pkce_verifier)
+        );
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs Postgres (DATABASE_URL)"]
+    async fn es256_id_token_logs_in(pool: PgPool) {
+        let a = stub(200, token_resp(Some(id_token_es256(&NONCE)))).await;
+        let c = claim(&pool).await;
+        let pool = Arc::new(pool);
+        let tasks = crate::detached::Tracker::new();
+        let cookie = finish_callback(&ctx(a), &pool, &tasks, "code".into(), c, "192.0.2.51", "ua")
+            .await
+            .unwrap();
+        assert_eq!(cookie.name(), SESSION_COOKIE);
     }
 
     #[sqlx::test]

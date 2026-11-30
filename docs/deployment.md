@@ -18,10 +18,19 @@ below are generic, use `podman`, and use placeholders only.
   local-dev values and must not be relied on.
 - FIPS: build with `--no-default-features --features fips` and set
   `STIG_REQUIRE_FIPS=1`. That runs the application's own Ed25519, HMAC,
-  SHA-2, SAML RSA verification and session RNG inside the AWS-LC FIPS module
-  (pending CMVP; no certificate), and outbound TLS (webhooks, OIDC, DISA
-  sync, SMTP STARTTLS). OIDC ID-token verification and state/nonce, and
-  Postgres SCRAM stay outside it. A FIPS build offers only classical
+  SHA-2, SAML RSA verification, OIDC ID-token signature verification, OAuth
+  state/nonce/PKCE and session RNG inside the AWS-LC FIPS module (pending
+  CMVP; no certificate), and outbound TLS (webhooks, OIDC, DISA sync, SMTP
+  STARTTLS). Accepted ID-token algorithms are RS256, PS256, ES256, ES384 and
+  EdDSA, intersected with the IdP's `id_token_signing_alg_values_supported`
+  (startup fails if none remain; an IdP that omits the field is treated as
+  RS256 only); RSA keys must be 2048 to 8192 bits. A National Security System (CNSA)
+  deployment should configure the IdP to sign ID tokens with ES384: 2048-bit
+  RSA, P-256 and EdDSA do not fit CNSA. The JWKS is fetched once
+  at startup, so restart the backend after an IdP key rotation. Postgres
+  SCRAM stays outside the module, and the database link is not TLS-protected
+  by the backend (`sqlx` is built without TLS): put a local TLS-terminating
+  proxy in front of Postgres and use client-certificate authentication. A FIPS build offers only classical
   (P-384, P-256) outbound TLS key exchange unless
   `STIG_FIPS_PENDING_ALGS=X25519MLKEM768,ML-KEM-1024` is set; set it to get
   the hybrid and `ML-KEM-1024` groups (pending validation). The in-module algorithms

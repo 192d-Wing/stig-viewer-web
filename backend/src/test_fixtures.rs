@@ -521,15 +521,15 @@ pub fn lazy_state() -> (AppState, StigDir) {
 /// discovery, empty key set, test-auth header off), for router-level tests
 /// that never reach the identity provider.
 pub fn auth_state(state: &AppState) -> crate::api::auth::AppAuthState {
+    use crate::api::oidc_jwk::{OidcClient, OidcJwks, OidcProviderMetadata};
     use openidconnect::core::{
-        CoreClient, CoreJsonWebKeySet, CoreJwsSigningAlgorithm, CoreProviderMetadata,
-        CoreResponseType, CoreSubjectIdentifierType,
+        CoreJwsSigningAlgorithm, CoreResponseType, CoreSubjectIdentifierType,
     };
     use openidconnect::{
         AuthUrl, ClientId, ClientSecret, IssuerUrl, JsonWebKeySetUrl, ResponseTypes,
     };
     const ISS: &str = "https://idp.test/realms/x";
-    let meta = CoreProviderMetadata::new(
+    let meta = OidcProviderMetadata::new(
         IssuerUrl::new(ISS.into()).expect("issuer"),
         AuthUrl::new("https://idp.test/auth".into()).expect("auth url"),
         JsonWebKeySetUrl::new("https://idp.test/jwks".into()).expect("jwks url"),
@@ -539,9 +539,8 @@ pub fn auth_state(state: &AppState) -> crate::api::auth::AppAuthState {
         Default::default(),
     );
     let client_id = ClientId::new("cid".into());
-    let client_secret = ClientSecret::new("secret".into());
-    let client =
-        CoreClient::from_provider_metadata(meta, client_id.clone(), Some(client_secret.clone()));
+    let client_secret = ClientSecret::new(crate::crypto::rand::url_token(24).expect("rng"));
+    let client = OidcClient::from_provider_metadata(meta, client_id.clone(), Some(client_secret));
     crate::api::auth::AppAuthState {
         pool: state.pool.clone(),
         oidc: crate::api::auth::OidcContext {
@@ -550,9 +549,9 @@ pub fn auth_state(state: &AppState) -> crate::api::auth::AppAuthState {
             public_auth_base: "https://idp.test".into(),
             internal_issuer: ISS.into(),
             public_issuer: ISS.into(),
-            jwks: CoreJsonWebKeySet::new(vec![]),
+            jwks: OidcJwks::new(vec![]),
+            allowed_algs: vec![CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256],
             client_id,
-            client_secret,
             frontend_url: "http://localhost:5173".into(),
             allow_test_auth_header: false,
         },

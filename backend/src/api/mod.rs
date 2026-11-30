@@ -34,6 +34,7 @@ pub mod findings_bulk;
 pub mod health;
 pub mod notice;
 pub mod notifications;
+pub mod oidc_jwk;
 pub mod oscal;
 pub mod rate_limit;
 pub mod report;
