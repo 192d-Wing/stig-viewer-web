@@ -13,7 +13,10 @@
 //! in `STIG_FIPS_PENDING_ALGS` (`FipsPolicy::require`); no validation of it is
 //! claimed. Postgres SCRAM (sqlx) does not run in the module; see
 //! [`OUTSIDE_MODULE`]. RustCrypto crates stay linked through openidconnect but
-//! no code path calls them (#220 item 1).
+//! no code path calls them (#220 item 1). The Postgres TLS transport does run
+//! in the module (sqlx on rustls/AWS-LC); `postgres-scram` applies only when
+//! the server asks for password authentication, which client-certificate auth
+//! avoids.
 //!
 //! `STIG_REQUIRE_FIPS` makes a non-`fips` build refuse to start. One
 //! `system.fips_policy` audit event is written at server startup.
@@ -36,6 +39,8 @@ pub const REQUIRE_FIPS_ENV: &str = "STIG_REQUIRE_FIPS";
 pub const POLICY_ACTION: &str = "system.fips_policy";
 
 /// Crypto that still runs outside the FIPS module even in a `fips` build.
+/// `postgres-scram` only applies when the server asks for password auth;
+/// client-certificate auth (`docs/deployment.md`) avoids it.
 pub const OUTSIDE_MODULE: [&str; 1] = ["postgres-scram"];
 
 /// Bound on the startup audit write, so a hung pool cannot stall startup.
@@ -286,7 +291,7 @@ pub fn startup_guard() -> Result<FipsStartup> {
         );
         tracing::warn!(
             outside_module = ?OUTSIDE_MODULE,
-            "Postgres SCRAM does not use the FIPS module; this is not a compliance claim"
+            "Postgres SCRAM (only if the server asks for a password) does not use the FIPS module; this is not a compliance claim"
         );
     } else {
         tracing::info!(require_fips = false, "FIPS mode: not compiled in");

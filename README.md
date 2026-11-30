@@ -634,9 +634,9 @@ reports FIPS). OIDC ID-token signature verification (RS256, PS256, ES256,
 ES384 and EdDSA, intersected with the IdP's `id_token_signing_alg_values_supported`;
 RSA keys of 2048 to 8192 bits) and OIDC state, nonce and PKCE generation also
 run in the module (`crypto::jws`, `api::oidc_jwk`, #220). Still outside it:
-Postgres SCRAM (`sqlx`, built without TLS; for the database link, prefer
-client-certificate authentication through a local TLS-terminating proxy, as
-`sqlx` TLS support is a separate follow-up). The RustCrypto crates (`rsa`,
+Postgres SCRAM (`sqlx`; used only when the server asks for password auth, and
+the Postgres TLS transport itself runs in the module; prefer
+client-certificate authentication, see `docs/deployment.md`). The RustCrypto crates (`rsa`,
 `p256`, `p384`, `sha2`, `hmac`, `ed25519-dalek`) stay linked because
 `openidconnect` depends on them, but no code path calls them. The in-module
 primitives are classical except the optional ML-DSA-87 signature: FIPS mode is

@@ -1,0 +1,51 @@
+name: db-tls
+
+# Postgres TLS with client-certificate auth (#228) against a throwaway server.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "backend/**"
+      - "scripts/pg-tls-check.sh"
+      - ".github/workflows/db-tls.yml"
+  pull_request:
+    paths:
+      - "backend/**"
+      - "scripts/pg-tls-check.sh"
+      - ".github/workflows/db-tls.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  pg-tls:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        crypto: [non-fips, fips]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Check the toolchain
+        run: |
+          shellcheck scripts/pg-tls-check.sh
+          podman --version
+          openssl version
+          cmake --version && go version && perl -v | head -2
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: backend
+
+      - name: Check Postgres TLS and client-certificate auth
+        env:
+          CRYPTO: ${{ matrix.crypto }}
+        run: scripts/pg-tls-check.sh
