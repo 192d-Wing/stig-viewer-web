@@ -196,7 +196,9 @@ fn io_wraps_rustls(io: &std::io::Error) -> bool {
         if e.is::<rustls::Error>() {
             return true;
         }
-        inner = e.downcast_ref::<std::io::Error>().and_then(|i| i.get_ref());
+        inner = e
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::get_ref);
     }
     false
 }
