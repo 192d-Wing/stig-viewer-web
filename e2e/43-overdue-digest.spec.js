@@ -5,7 +5,7 @@ import { resetDb, setUserRole, BACKEND } from "./helpers.js";
 // care about, so reqwest fails to connect and `webhook_deliveries` gets
 // a row with `error` populated. That's how we prove the dispatch path
 // actually ran without standing up a real HTTP receiver.
-const UNREACHABLE_URL = "http://127.0.0.1:1/x";
+const UNREACHABLE_URL = "http://webhook-unreachable.invalid/x";
 
 async function ensureUser(request, name) {
   const res = await request.get(`${BACKEND}/api/users/me`, {
@@ -123,7 +123,7 @@ test.describe("Overdue digest webhook", () => {
     const rows = await waitForDeliveries(request, "alice", hook.id, 1);
     const row = rows[0];
     expect(row.kind).toBe("overdue_digest");
-    // POST to 127.0.0.1:1 fails → error string set, http_status null.
+    // POST to the .invalid host fails → error category set, http_status null.
     expect(row.error).toBeTruthy();
     expect(row.httpStatus).toBeNull();
     // Payload mentions the fleet-wide overdue count and the asset.

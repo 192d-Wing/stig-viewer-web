@@ -256,7 +256,6 @@ struct Webhook {
 struct Delivery {
     kind: String,
     http_status: Option<i32>,
-    response: Option<String>,
     error: Option<String>,
     attempted_at: Option<String>,
 }
@@ -2461,7 +2460,7 @@ fn WebhooksSection(props: &SectionProps) -> Html {
                     <FormField label="Name">
                         <Input value={field(|f| &f.name)} on_change={edit(|f, v| f.name = v)} placeholder="Slack #security" />
                     </FormField>
-                    <FormField label="URL" description="Slack incoming webhook URL or any HTTPS endpoint.">
+                    <FormField label="URL" description="Slack incoming webhook URL or any HTTPS endpoint. Loopback, link-local and cloud metadata addresses are rejected.">
                         <Input value={field(|f| &f.url)} on_change={edit(|f, v| f.url = v)}
                                placeholder="https://hooks.slack.com/services/…" />
                     </FormField>
@@ -2527,6 +2526,23 @@ fn WebhooksSection(props: &SectionProps) -> Html {
     }
 }
 
+/// Human text for the backend's fixed delivery error categories. Unknown
+/// strings (the static signing-refusal message) are shown as-is.
+fn delivery_detail(error: Option<&str>) -> &str {
+    match error {
+        None | Some("") => "",
+        Some("timeout") => "Timed out",
+        Some("connect") => "Could not connect (DNS or connection failure)",
+        Some("tls") => "TLS handshake failed",
+        Some("blocked_address") => "Destination address is not allowed",
+        Some("redirect_not_followed") => {
+            "Receiver answered with a redirect; redirects are not followed. Use the final URL."
+        }
+        Some("other") => "Delivery failed",
+        Some(other) => other,
+    }
+}
+
 fn delivery_columns() -> Vec<Column<Delivery>> {
     vec![
         Column::new(
@@ -2537,7 +2553,10 @@ fn delivery_columns() -> Vec<Column<Delivery>> {
         Column::new("kind", "Kind", |d: &Delivery| html! { {d.kind.clone()} }),
         Column::new("status", "Status", |d: &Delivery| {
             match (&d.error, d.http_status) {
-                (Some(e), _) if !e.is_empty() => {
+                (Some(e), Some(code)) if !e.is_empty() => {
+                    html! { <StatusIndicator kind="warning">{code}</StatusIndicator> }
+                }
+                (Some(e), None) if !e.is_empty() => {
                     html! { <StatusIndicator kind="error">{"Failed"}</StatusIndicator> }
                 }
                 (_, Some(code)) if (200..300).contains(&code) => {
@@ -2549,12 +2568,8 @@ fn delivery_columns() -> Vec<Column<Delivery>> {
             }
         }),
         Column::new("detail", "Detail", |d: &Delivery| {
-            let detail = d
-                .error
-                .clone()
-                .or_else(|| d.response.clone())
-                .unwrap_or_default();
-            html! { <UiBox variant="code">{head(&detail, 200)}</UiBox> }
+            let detail = delivery_detail(d.error.as_deref());
+            html! { <UiBox variant="code">{head(detail, 200)}</UiBox> }
         }),
     ]
 }
@@ -3222,5 +3237,29 @@ mod hook_request_tests {
         };
         assert!(hook_form_error(&all).is_none());
         assert!(hook_form_error(&HookForm::default()).is_none());
+    }
+}
+
+#[cfg(test)]
+mod delivery_detail_tests {
+    use super::delivery_detail;
+
+    #[test]
+    fn categories_map_to_text_and_unknown_passes_through() {
+        assert_eq!(delivery_detail(None), "");
+        for (cat, text) in [
+            ("timeout", "Timed out"),
+            ("connect", "Could not connect (DNS or connection failure)"),
+            ("tls", "TLS handshake failed"),
+            ("blocked_address", "Destination address is not allowed"),
+            (
+                "redirect_not_followed",
+                "Receiver answered with a redirect; redirects are not followed. Use the final URL.",
+            ),
+            ("other", "Delivery failed"),
+        ] {
+            assert_eq!(delivery_detail(Some(cat)), text, "{cat}");
+        }
+        assert_eq!(delivery_detail(Some("static refusal")), "static refusal");
     }
 }

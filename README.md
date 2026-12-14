@@ -674,6 +674,12 @@ webhooks (documentation only) and is enforced at 48 bytes for V3-only webhooks
 HMAC-SHA-384) over the same body. Receivers that must meet CNSA 2.0 should
 require V2 and use a secret of at least 48 bytes.
 
+### Webhook destinations
+
+Webhook URLs may not target loopback, link-local, cloud metadata, multicast or
+unspecified addresses; redirects are not followed; only the HTTP status and an
+error category are stored. See "Outbound webhooks" in `docs/deployment.md`.
+
 ### Webhook signatures
 
 Signed deliveries carry three signature-related headers. V1 and V2 cover the
