@@ -1,5 +1,19 @@
 import { test, expect } from "@playwright/test";
-import { loginAs, resetDb, BACKEND } from "./helpers.js";
+import { loginAs, resetDb, setUserRole, BACKEND } from "./helpers.js";
+
+async function userId(request, name) {
+  const r = await request.get(`${BACKEND}/api/users/me`, {
+    headers: { "X-User-Id": name },
+  });
+  return (await r.json()).id;
+}
+
+async function grant(request, asUser, assetId, targetUserId, permission) {
+  return request.post(`${BACKEND}/api/assets/${assetId}/acl`, {
+    headers: { "X-User-Id": asUser, "Content-Type": "application/json" },
+    data: { userId: targetUserId, permission },
+  });
+}
 
 /**
  * Seed: alice's asset + 'edge' checklist, returning the first rule id
@@ -24,6 +38,16 @@ async function seedChecklistAndComment(request) {
     })
     .then((r) => r.json());
   const ruleId = detail.rules[0].id;
+  // Reacting needs `write` on the asset; bob and carol react in these specs.
+  for (const name of ["bob", "carol"]) {
+    await grant(
+      request,
+      "alice",
+      asset.id,
+      await userId(request, name),
+      "write",
+    );
+  }
   const comment = await request
     .post(
       `${BACKEND}/api/checklists/${checklist.id}/rules/${encodeURIComponent(ruleId)}/comments`,
@@ -227,6 +251,61 @@ test.describe("Comment reactions — API", () => {
     expect(freshRow.reactions.thumbs_up.count).toBe(0);
     expect(freshRow.reactions.check.count).toBe(0);
     expect(freshRow.reactions.question.count).toBe(0);
+  });
+});
+
+test.describe("Comment reactions — authorization", () => {
+  test.beforeEach(async () => {
+    await resetDb();
+  });
+
+  test("ungranted reaction POST and DELETE return 403, count unchanged", async ({
+    request,
+  }) => {
+    const { checklistId, ruleId, commentId } =
+      await seedChecklistAndComment(request);
+    await userId(request, "mallory");
+
+    await request.post(`${BACKEND}/api/comments/${commentId}/reactions`, {
+      headers: { "X-User-Id": "bob", "Content-Type": "application/json" },
+      data: { reaction: "check" },
+    });
+
+    const post = await request.post(
+      `${BACKEND}/api/comments/${commentId}/reactions`,
+      {
+        headers: {
+          "X-User-Id": "mallory",
+          "Content-Type": "application/json",
+        },
+        data: { reaction: "check" },
+      },
+    );
+    expect(post.status()).toBe(403);
+    const del = await request.delete(
+      `${BACKEND}/api/comments/${commentId}/reactions/check`,
+      { headers: { "X-User-Id": "mallory" } },
+    );
+    expect(del.status()).toBe(403);
+
+    const c = await fetchComment(
+      request,
+      checklistId,
+      ruleId,
+      commentId,
+      "alice",
+    );
+    expect(c.reactions.check.count).toBe(1);
+
+    await setUserRole("audit-admin", "admin");
+    const denied = await request
+      .get(`${BACKEND}/api/audit/events?action=authz.denied`, {
+        headers: { "X-User-Id": "audit-admin" },
+      })
+      .then((r) => r.json());
+    expect(denied.rows.map((r) => r.detail.route)).toContain(
+      "/api/comments/:id/reactions",
+    );
   });
 });
 

@@ -69,6 +69,25 @@ fn parse_save_error(message: String) -> Option<String> {
     Some(message)
 }
 
+const NO_WRITE_MSG: &str = "You need write access to this system.";
+
+/// Comment-action status text: a 403 means the caller lacks write access.
+fn comment_status_text(status: u16) -> String {
+    if status == 403 {
+        NO_WRITE_MSG.to_string()
+    } else {
+        status.to_string()
+    }
+}
+
+/// Like `parse_save_error`, but maps a 403 to the write-access message.
+fn comment_error_text(message: String) -> Option<String> {
+    if matches!(message.trim(), "403" | "Forbidden") {
+        return Some(NO_WRITE_MSG.to_string());
+    }
+    parse_save_error(message)
+}
+
 fn severity_label(sev: &str) -> String {
     if sev.is_empty() {
         "—".to_string()
@@ -163,6 +182,7 @@ struct DetailPayload {
     asset: AssetInfo,
     stig: Value,
     rules: Vec<RuleRow>,
+    can_write: bool,
 }
 
 /// What the view keeps of `GET /api/checklists/:id`.
@@ -173,6 +193,8 @@ struct Detail {
     asset_name: String,
     owner_id: String,
     rules: Vec<Rc<RuleRow>>,
+    /// Advisory flag from the API: the caller may comment and react.
+    can_write: bool,
 }
 
 impl From<DetailPayload> for Detail {
@@ -189,6 +211,7 @@ impl From<DetailPayload> for Detail {
             asset_name: d.asset.name,
             owner_id: d.asset.owner_id,
             rules: d.rules.into_iter().map(Rc::new).collect(),
+            can_write: d.can_write,
         }
     }
 }
@@ -564,7 +587,7 @@ impl ViewState {
                 self.comment_draft.set(String::new());
                 self.refresh_comments(&rule_id).await;
             }
-            Err(e) => self.comment_error.set(parse_save_error(e)),
+            Err(e) => self.comment_error.set(comment_error_text(e)),
         }
         self.posting_comment.set(false);
     }
@@ -590,7 +613,9 @@ impl ViewState {
         self.comment_error.set(None);
         match api_fetch("DELETE", &format!("/api/comments/{comment_id}")).await {
             Ok(res) if res.ok() => self.refresh_comments(&rule_id).await,
-            Ok(res) => self.comment_error.set(Some(res.status().to_string())),
+            Ok(res) => self
+                .comment_error
+                .set(Some(comment_status_text(res.status()))),
             Err(e) => self.comment_error.set(Some(e)),
         }
     }
@@ -620,8 +645,10 @@ impl ViewState {
         };
         match res {
             Ok(res) if res.ok() => self.refresh_comments(&rule_id).await,
-            Ok(res) => self.comment_error.set(Some(res.status().to_string())),
-            Err(e) => self.comment_error.set(parse_save_error(e)),
+            Ok(res) => self
+                .comment_error
+                .set(Some(comment_status_text(res.status()))),
+            Err(e) => self.comment_error.set(comment_error_text(e)),
         }
     }
 
@@ -897,6 +924,7 @@ pub fn ChecklistView(props: &ChecklistViewProps) -> Html {
     };
 
     let is_owner = current_user.as_ref().map(|u| u.id.as_str()) == Some(detail.owner_id.as_str());
+    let can_write = detail.can_write;
     let gate_violated = finding_details_required(&s.draft.status, &s.draft.finding_details);
 
     let count_of = |status: &str| {
@@ -1195,12 +1223,16 @@ pub fn ChecklistView(props: &ChecklistViewProps) -> Html {
                             {secondary_note("No comments yet.")}
                         } else {
                             <SpaceBetween direction="vertical" size="xs">
-                                { for s.comments.iter().map(|c| comment_item(&s, &rule_id, c, current_user_id.as_deref())) }
+                                { for s.comments.iter().map(|c| comment_item(&s, &rule_id, c, current_user_id.as_deref(), can_write)) }
                             </SpaceBetween>
                         }
 
+                        if !can_write {
+                            {secondary_note("You need write access to this system to comment.")}
+                        }
                         <Textarea
                             value={(*s.comment_draft).clone()}
+                            disabled={!can_write}
                             on_change={on_comment_draft}
                             placeholder="Add a comment…"
                             rows={3}
@@ -1208,7 +1240,7 @@ pub fn ChecklistView(props: &ChecklistViewProps) -> Html {
                         />
                         <UiBox>
                             <Button variant="primary" loading={*s.posting_comment}
-                                    disabled={s.comment_draft.trim().is_empty()}
+                                    disabled={!can_write || s.comment_draft.trim().is_empty()}
                                     onclick={post_comment} testid="rule-comment-add">
                                 {"Add comment"}
                             </Button>
@@ -1601,7 +1633,13 @@ fn or_dash(s: &str) -> String {
 
 /// One comment of the rule's thread: author line, then either the inline
 /// editor or the body with its reaction and edit/delete buttons.
-fn comment_item(s: &ViewState, rule_id: &str, c: &Comment, current_user_id: Option<&str>) -> Html {
+fn comment_item(
+    s: &ViewState,
+    rule_id: &str,
+    c: &Comment,
+    current_user_id: Option<&str>,
+    can_write: bool,
+) -> Html {
     let is_author = current_user_id == Some(c.user_id.as_str());
     let is_editing_this = s.editing_comment_id.as_deref() == Some(c.id.as_str());
 
@@ -1671,7 +1709,7 @@ fn comment_item(s: &ViewState, rule_id: &str, c: &Comment, current_user_id: Opti
                         };
                         html! {
                             <Button key={key} variant={if summary.mine { "primary" } else { "inline-link" }}
-                                    aria_pressed={summary.mine} onclick={toggle}
+                                    aria_pressed={summary.mine} disabled={!can_write} onclick={toggle}
                                     testid={format!("rule-comment-reaction-{key}")}>
                                 {format!("{emoji} {}", summary.count)}
                             </Button>
@@ -1679,10 +1717,10 @@ fn comment_item(s: &ViewState, rule_id: &str, c: &Comment, current_user_id: Opti
                     }) }
                 </SpaceBetween>
                 <SpaceBetween direction="horizontal" size="xxs">
-                    <Button variant="inline-link" disabled={!is_author} onclick={start_edit} testid="rule-comment-edit">
+                    <Button variant="inline-link" disabled={!is_author || !can_write} onclick={start_edit} testid="rule-comment-edit">
                         {"Edit"}
                     </Button>
-                    <Button variant="inline-link" disabled={!is_author} onclick={delete} testid="rule-comment-delete">
+                    <Button variant="inline-link" disabled={!is_author || !can_write} onclick={delete} testid="rule-comment-delete">
                         {"Delete"}
                     </Button>
                 </SpaceBetween>
@@ -1772,5 +1810,32 @@ mod severity_badge_tests {
         assert_eq!(severity_color("CAT II"), "severity-medium");
         assert_eq!(severity_color("CAT III"), "severity-low");
         assert_eq!(severity_color("unknown"), "grey");
+    }
+}
+
+#[cfg(test)]
+mod comment_error_tests {
+    use super::*;
+
+    #[test]
+    fn forbidden_maps_to_write_access_message() {
+        assert_eq!(comment_status_text(403), NO_WRITE_MSG);
+        assert_eq!(comment_status_text(500), "500");
+        assert_eq!(
+            comment_error_text("Forbidden".into()).as_deref(),
+            Some(NO_WRITE_MSG)
+        );
+        assert_eq!(
+            comment_error_text("403".into()).as_deref(),
+            Some(NO_WRITE_MSG)
+        );
+        assert_eq!(
+            comment_error_text("Error 4030 in text".into()).as_deref(),
+            Some("Error 4030 in text")
+        );
+        assert_eq!(
+            comment_error_text("Only the author can edit this comment".into()).as_deref(),
+            Some("Only the author can edit this comment")
+        );
     }
 }

@@ -45,6 +45,9 @@ pub struct ChecklistDetail {
     pub asset: db_assets::AssetRow,
     pub stig: Value,
     pub rules: Vec<Value>,
+    /// Advisory: whether the caller may write (comment, edit rules) on this
+    /// asset. Reads stay open regardless.
+    pub can_write: bool,
 }
 
 /// POST /api/assets/:asset_id/checklists — apply a STIG to this asset.
@@ -174,6 +177,7 @@ pub async fn list_for_asset_handler(
 /// GET /api/checklists/:id — full checklist with merged rule states.
 pub async fn get_handler(
     State(state): State<AppState>,
+    Extension(user): Extension<AuthUser>,
     Path(id): Path<String>,
 ) -> Result<Json<ChecklistDetail>, StatusCode> {
     let checklist = db_checklists::get_checklist(state.pool.as_ref(), &id)
@@ -202,11 +206,15 @@ pub async fn get_handler(
         .map(|rule| merge_rule(rule, &override_by_rule))
         .collect();
 
+    let can_write = user.role != "viewer"
+        && asset_acl::user_can(state.pool.as_ref(), &asset.id, &user, "write").await;
+
     Ok(Json(ChecklistDetail {
         checklist,
         asset,
         stig,
         rules: merged,
+        can_write,
     }))
 }
 
@@ -874,6 +882,30 @@ mod tests {
         app_state, auth, seed_asset, seed_checklist, seed_rule, seed_user, RULES, STIG_ID,
     };
     use sqlx::PgPool;
+
+    #[sqlx::test]
+    #[ignore = "needs Postgres (DATABASE_URL)"]
+    async fn get_handler_reports_can_write(pool: PgPool) {
+        seed_user(&pool, "owner").await;
+        seed_user(&pool, "nosy").await;
+        seed_asset(&pool, "a1", "owner", false).await;
+        seed_checklist(&pool, "c1", "a1", STIG_ID).await;
+        let (state, _dir) = app_state(pool.clone());
+        for (u, role, want) in [
+            ("owner", "author", true),
+            ("nosy", "author", false),
+            ("owner", "viewer", false),
+        ] {
+            let Json(d) = get_handler(
+                State(state.clone()),
+                Extension(auth(u, role)),
+                Path("c1".into()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(d.can_write, want, "{u}/{role}");
+        }
+    }
 
     #[tokio::test]
     async fn load_stig_json_rejects_invalid_ids() {
