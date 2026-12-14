@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import http from "node:http";
 import { deflateRawSync } from "node:zlib";
 import { expect } from "@playwright/test";
 const BACKEND = process.env.VITE_API_URL || "http://localhost:8080";
@@ -284,4 +285,47 @@ export function breakCentralName(zip) {
   const cd = out.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
   out[cd + 46] ^= 0x01;
   return out;
+}
+
+/**
+ * Spin up an in-process HTTP listener bound to 127.0.0.1:<random>.
+ * Every inbound request is captured (method, headers, raw body) and
+ * acked with 200 (or answered by `respond(req, res)` when given). Returned helpers let the test read the capture array
+ * and shut the server down at teardown.
+ *
+ * Playwright's `request` fixture intercepts client-originated traffic
+ * only — it can't see outbound calls the backend makes — so we need a
+ * real listener the Rust process can POST to.
+ */
+export async function startCaptureServer(respond) {
+  const captures = [];
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      captures.push({
+        method: req.method,
+        headers: req.headers,
+        body: Buffer.concat(chunks).toString("utf8"),
+      });
+      if (respond) return respond(req, res);
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      res.end("ok");
+    });
+  });
+  // Bind 0.0.0.0 (not 127.0.0.1) so the backend container can reach us.
+  // The backend uses host.docker.internal — the special DNS name that
+  // docker-compose maps to the host gateway via extra_hosts.
+  await new Promise((resolve) => server.listen(0, "0.0.0.0", resolve));
+  const { port } = server.address();
+  return {
+    port,
+    url: `http://host.docker.internal:${port}/hook`,
+    captures,
+    close: () =>
+      new Promise((resolve) => {
+        server.closeAllConnections?.();
+        server.close(() => resolve());
+      }),
+  };
 }

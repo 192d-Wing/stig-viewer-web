@@ -162,6 +162,38 @@ DATABASE_MIGRATION_URL=postgres://stig_owner@db.example.mil/stig_viewer?sslmode=
 - Air-gapped sites: set `STIG_SYNC_ON_START=false` with a large interval and
   load STIGs by admin upload.
 
+### Outbound webhooks
+
+- Webhook URLs must not point at loopback (`127.0.0.0/8`, `::1`,
+  `localhost`, `*.localhost`), link-local (`169.254.0.0/16`, `fe80::/10`),
+  cloud metadata (exactly `169.254.169.254`, `168.63.129.16`,
+  `100.100.100.200`, `fd00:ec2::254` and `fd20:ce::254`), multicast, broadcast or unspecified
+  addresses. IPv6 forms that embed an IPv4 address (IPv4-mapped,
+  IPv4-compatible, SIIT, NAT64 `64:ff9b::/96`, 6to4
+  `2002::/16`, Teredo `2001::/32`) are judged by the embedded address.
+- RFC 1918 and ULA (`fc00::/7`) addresses are allowed, so a receiver on the
+  same host must be addressed by a non-loopback address.
+- The check runs at save time and again at every send, against every address
+  the name resolves to; a name that resolves to any blocked address is
+  refused. The connection goes only to the addresses that were checked.
+  Rows saved by an older version that point at a blocked address are never
+  sent and are recorded as `blocked_address`.
+- Redirects are not followed; a 3xx answer is recorded as
+  `redirect_not_followed`. Configure the final URL.
+- Proxy environment variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`) are
+  ignored for webhook delivery, because a proxy would resolve the name itself
+  and bypass the address check. Deployments that reach Slack or Teams only
+  through an egress proxy need a different design.
+- Only the HTTP status code and an error category (`timeout`, `connect`,
+  `tls`, `blocked_address`, `redirect_not_followed`, `other`) are stored. The
+  response body is never read.
+- Residual risk: other tunnelling or translation prefixes are not decoded (including
+  NAT64 local-use `64:ff9b:1::/48`),
+  and other cloud metadata services are not listed. An admin can still learn
+  status codes and connect/timeout results (a status and timing oracle) for
+  RFC 1918 and other private ranges. Restricting egress from the backend at
+  the firewall is recommended.
+
 ## 5. Signing and restore
 
 - `SIGNING_KEY_HEX` (`<64-hex-chars>`; unset means signing is off) and

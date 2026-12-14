@@ -1,48 +1,7 @@
 import { test, expect } from "@playwright/test";
 import http from "node:http";
 import crypto from "node:crypto";
-import { resetDb, setUserRole, BACKEND } from "./helpers.js";
-
-/**
- * Spin up an in-process HTTP listener bound to 127.0.0.1:<random>.
- * Every inbound request is captured (method, headers, raw body) and
- * acked with 200. Returned helpers let the test read the capture array
- * and shut the server down at teardown.
- *
- * Playwright's `request` fixture intercepts client-originated traffic
- * only — it can't see outbound calls the backend makes — so we need a
- * real listener the Rust process can POST to.
- */
-async function startCaptureServer() {
-  const captures = [];
-  const server = http.createServer((req, res) => {
-    const chunks = [];
-    req.on("data", (c) => chunks.push(c));
-    req.on("end", () => {
-      captures.push({
-        method: req.method,
-        headers: req.headers,
-        body: Buffer.concat(chunks).toString("utf8"),
-      });
-      res.writeHead(200, { "Content-Type": "text/plain" });
-      res.end("ok");
-    });
-  });
-  // Bind 0.0.0.0 (not 127.0.0.1) so the backend container can reach us.
-  // The backend uses host.docker.internal — the special DNS name that
-  // docker-compose maps to the host gateway via extra_hosts.
-  await new Promise((resolve) => server.listen(0, "0.0.0.0", resolve));
-  const { port } = server.address();
-  return {
-    url: `http://host.docker.internal:${port}/hook`,
-    captures,
-    close: () =>
-      new Promise((resolve) => {
-        server.closeAllConnections?.();
-        server.close(() => resolve());
-      }),
-  };
-}
+import { resetDb, setUserRole, BACKEND, startCaptureServer } from "./helpers.js";
 
 async function ensureUser(request, name) {
   const res = await request.get(`${BACKEND}/api/users/me`, {
@@ -308,6 +267,46 @@ test.describe("Webhook HMAC payload signing", () => {
       const swText = await sw.text();
       expect(swText).toContain("48 bytes");
       expect(swText).not.toContain(shortSecret);
+    } finally {
+      await capture.close();
+    }
+  });
+  test("redirects are not followed and the response body is not exposed", async ({
+    request,
+  }) => {
+    const marker = `LEAK-MARKER-${crypto.randomBytes(8).toString("hex")}`;
+    let port = 0;
+    const seen = [];
+    const capture = await startCaptureServer((req, res) => {
+      seen.push(req.url);
+      res.writeHead(302, {
+        Location: `http://host.docker.internal:${port}/followed`,
+        "Content-Type": "text/plain",
+      });
+      res.end(marker);
+    });
+    port = capture.port;
+    try {
+      await ensureUser(request, "alice");
+      await setUserRole("alice", "admin");
+      const headers = { "X-User-Id": "alice", "Content-Type": "application/json" };
+      const hook = await request
+        .post(`${BACKEND}/api/webhooks`, {
+          headers,
+          data: { name: "redirector", url: capture.url, kinds: ["assigned"] },
+        })
+        .then((r) => r.json());
+      const fire = await request.post(`${BACKEND}/api/webhooks/${hook.id}/test`, {
+        headers,
+      });
+      expect(fire.status()).toBe(202);
+      const rows = await waitForDeliveries(request, "alice", hook.id, 1);
+      await new Promise((r) => setTimeout(r, 300));
+      expect(seen).toEqual(["/hook"]);
+      expect(rows[0].httpStatus).toBe(302);
+      expect(rows[0].error).toBe("redirect_not_followed");
+      expect(rows[0]).not.toHaveProperty("response");
+      expect(JSON.stringify(rows)).not.toContain(marker);
     } finally {
       await capture.close();
     }

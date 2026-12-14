@@ -2,11 +2,11 @@ import { test, expect } from "@playwright/test";
 import { randomBytes } from "node:crypto";
 import { loginAs, resetDb, setUserRole, BACKEND } from "./helpers.js";
 
-// Address that's guaranteed to fail to connect (port 1 reserved/unused
-// on every dev box we care about). The reqwest POST errors out and the
+// Host that passes URL validation but never resolves (RFC 6761 .invalid).
+// The reqwest POST errors out and the
 // delivery row gets written with a populated `error` column — that's
 // what we assert on below.
-const UNREACHABLE_URL = "http://127.0.0.1:1/webhook";
+const UNREACHABLE_URL = "http://webhook-unreachable.invalid/webhook";
 
 async function ensureUser(request, name) {
   const res = await request.get(`${BACKEND}/api/users/me`, {
@@ -382,12 +382,64 @@ test.describe("Outbound webhooks", () => {
     const rows = await waitForDeliveries(request, "alice", hook.id, 1);
     const row = rows[0];
     expect(row.kind).toBe("assigned");
-    // The POST to 127.0.0.1:1 fails → error string populated, http_status null.
-    expect(row.error).toBeTruthy();
+    // DNS failure → error category populated, http_status null.
+    expect(["connect", "timeout"]).toContain(row.error);
+    expect(row).not.toHaveProperty("response");
     expect(row.httpStatus).toBeNull();
     // Payload is the Slack-shaped JSON we generated server-side.
     expect(row.payload).toContain("assigned to");
     expect(row.payload).toContain("webhook-host");
+  });
+
+  test("API: webhook URL must not target loopback/link-local/metadata", async ({
+    request,
+  }) => {
+    await ensureUser(request, "alice");
+    await setUserRole("alice", "admin");
+    const headers = { "X-User-Id": "alice", "Content-Type": "application/json" };
+    const blocked = [
+      "http://127.0.0.1:1/x",
+      "http://localhost/x",
+      "http://a.localhost/x",
+      "http://2130706433/",
+      "http://0x7f.1/",
+      "http://[::1]/",
+      "http://[::ffff:127.0.0.1]/",
+      "http://169.254.169.254/latest/meta-data/",
+      "http://[fd00:ec2::254]/",
+      "http://0.0.0.0/",
+    ];
+    for (const url of blocked) {
+      const res = await request.post(`${BACKEND}/api/webhooks`, {
+        headers,
+        data: { name: "blocked", url },
+      });
+      expect(res.status(), url).toBe(400);
+    }
+    for (const url of ["http://10.1.2.3/hook", "http://[fd00::1]/hook"]) {
+      const res = await request.post(`${BACKEND}/api/webhooks`, {
+        headers,
+        data: { name: "private-ok", url },
+      });
+      expect(res.status(), url).toBe(201);
+    }
+    const hook = await request
+      .post(`${BACKEND}/api/webhooks`, {
+        headers,
+        data: { name: "patch-me", url: "https://example.invalid/hook" },
+      })
+      .then((r) => r.json());
+    const patchRes = await request.patch(`${BACKEND}/api/webhooks/${hook.id}`, {
+      headers,
+      data: { url: "http://127.0.0.1/" },
+    });
+    expect(patchRes.status()).toBe(400);
+    const list = await request
+      .get(`${BACKEND}/api/webhooks`, { headers })
+      .then((r) => r.json());
+    expect(list.find((h) => h.id === hook.id).url).toBe(
+      "https://example.invalid/hook",
+    );
   });
 
   test("API: disabled webhooks do not receive events", async ({ request }) => {

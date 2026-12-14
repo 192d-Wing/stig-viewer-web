@@ -1,5 +1,13 @@
 //! Outbound webhook delivery + admin CRUD.
 //!
+//! ## Egress
+//!
+//! Delivery never follows redirects, ignores proxy environment variables,
+//! refuses loopback / link-local / metadata / multicast / unspecified
+//! destinations (at save time and, against every resolved address, at send
+//! time; see `webhook_egress`), and stores only the HTTP status code plus a
+//! fixed error category. The response body is never read.
+//!
 //! ## Payload signing (HMAC-SHA256, HMAC-SHA384 and timestamped V3)
 //!
 //! In `all` mode (the default) every delivery whose `webhooks.secret` is
@@ -115,6 +123,7 @@ use std::time::Duration;
 use crate::api::audit_tx;
 use crate::api::auth::AuthUser;
 use crate::api::request_ctx::RequestCtx;
+use crate::api::webhook_egress::{self, AddrPolicy, DeliveryError};
 use crate::crypto;
 use crate::AppState;
 
@@ -196,7 +205,10 @@ fn unix_now() -> u64 {
 }
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
-const RESPONSE_SNIPPET_LIMIT: usize = 500;
+/// Static signing-refusal message recorded in `webhook_deliveries.error`.
+/// Allow-listed on read and in migration 053.
+const SIGNING_REFUSAL_V3_SHORT_SECRET: &str =
+    "V3-only webhook has no secret of at least 48 bytes; delivery refused";
 
 /// Allowed values for the `kinds` column. Anything outside this set is
 /// rejected with 400 by create/update so we don't end up with a webhook
@@ -325,7 +337,7 @@ fn signing_refusal(w: &WebhookRow) -> Option<&'static str> {
     if SignatureVersions::from_stored(&w.signature_versions) == SignatureVersions::V3Only
         && w.secret.len() < V3_ONLY_MIN_SECRET_BYTES
     {
-        Some("V3-only webhook has no secret of at least 48 bytes; delivery refused")
+        Some(SIGNING_REFUSAL_V3_SHORT_SECRET)
     } else {
         None
     }
@@ -413,9 +425,22 @@ pub struct DeliveryRow {
     pub kind: String,
     pub payload: String,
     pub http_status: Option<i32>,
-    pub response: Option<String>,
     pub error: Option<String>,
     pub attempted_at: DateTime<Utc>,
+}
+
+/// Allow-list for `error` on read: legacy rows may hold raw transport
+/// strings, which are never returned.
+fn public_error(stored: Option<String>) -> Option<String> {
+    stored.map(|e| {
+        if DeliveryError::ALL.iter().any(|c| c.as_str() == e)
+            || e == SIGNING_REFUSAL_V3_SHORT_SECRET
+        {
+            e
+        } else {
+            DeliveryError::Other.as_str().to_string()
+        }
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -467,8 +492,11 @@ fn map_sqlx(e: sqlx::Error) -> StatusCode {
     StatusCode::INTERNAL_SERVER_ERROR
 }
 
-fn valid_url(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://")
+fn check_url(url: &str) -> Result<(), HookError> {
+    webhook_egress::validate_url(url).map_err(|r| HookError {
+        status: StatusCode::BAD_REQUEST,
+        message: r.message(),
+    })
 }
 
 // ── Handlers ───────────────────────────────────────────────────────────────
@@ -504,9 +532,10 @@ pub async fn create_handler(
 
     let name = req.name.trim().to_string();
     let url = req.url.trim().to_string();
-    if name.is_empty() || url.is_empty() || !valid_url(&url) {
+    if name.is_empty() || url.is_empty() {
         return Err(StatusCode::BAD_REQUEST.into());
     }
+    check_url(&url)?;
 
     let secret = req.secret.unwrap_or_default();
     let kinds = req
@@ -608,9 +637,10 @@ pub async fn update_handler(
     let url = match req.url {
         Some(u) => {
             let u = u.trim().to_string();
-            if u.is_empty() || !valid_url(&u) {
+            if u.is_empty() {
                 return Err(StatusCode::BAD_REQUEST.into());
             }
+            check_url(&u)?;
             u
         }
         None => existing.url,
@@ -755,7 +785,7 @@ pub async fn list_deliveries_handler(
 
     let rows = sqlx::query_as::<_, DeliveryRow>(
         r#"
-        SELECT id, webhook_id, kind, payload, http_status, response, error, attempted_at
+        SELECT id, webhook_id, kind, payload, http_status, error, attempted_at
           FROM webhook_deliveries
          WHERE webhook_id = $1
          ORDER BY attempted_at DESC
@@ -766,6 +796,13 @@ pub async fn list_deliveries_handler(
     .fetch_all(state.pool.as_ref())
     .await
     .map_err(map_sqlx)?;
+    let rows = rows
+        .into_iter()
+        .map(|mut r| {
+            r.error = public_error(r.error.take());
+            r
+        })
+        .collect();
     Ok(Json(rows))
 }
 
@@ -1519,6 +1556,20 @@ fn build_request_at(
 }
 
 async fn deliver_one(pool: &PgPool, webhook: &WebhookRow, event: &WebhookEvent) {
+    deliver_one_with(pool, webhook, event, AddrPolicy::Strict).await
+}
+
+/// Signs and sends one event, then records the outcome. Redirects are never
+/// followed, destinations on loopback / link-local / metadata / multicast /
+/// unspecified addresses are refused (checked at send time against every
+/// resolved address), and nothing from the remote response except the HTTP
+/// status code is read or stored; failures are recorded as a fixed category.
+async fn deliver_one_with(
+    pool: &PgPool,
+    webhook: &WebhookRow,
+    event: &WebhookEvent,
+    policy: AddrPolicy,
+) {
     let payload = format_for_flavor(event, &webhook.flavor);
     let kind = event.kind.as_str();
     let body = match serde_json::to_string(&payload) {
@@ -1530,75 +1581,57 @@ async fn deliver_one(pool: &PgPool, webhook: &WebhookRow, event: &WebhookEvent) 
     };
 
     if let Some(reason) = signing_refusal(webhook) {
-        record_delivery(pool, &webhook.id, kind, &body, None, None, Some(reason)).await;
+        record_delivery(pool, &webhook.id, kind, &body, None, Some(reason)).await;
         return;
     }
 
-    let client = crate::crypto::tls::http_client_builder()
-        .timeout(REQUEST_TIMEOUT)
-        .build();
-    let client = match client {
-        Ok(c) => c,
-        Err(e) => {
-            // Couldn't even build the client — still record so the UI shows
-            // *something* rather than silently dropping the event.
-            record_delivery(
-                pool,
-                &webhook.id,
-                kind,
-                &body,
-                None,
-                None,
-                Some(&e.to_string()),
-            )
-            .await;
-            return;
-        }
-    };
-
-    let req = build_request(&client, webhook, &body);
-
-    match req.send().await {
-        Ok(resp) => {
-            let status = resp.status().as_u16() as i32;
-            let text = resp.text().await.unwrap_or_default();
-            let snippet = truncate(&text, RESPONSE_SNIPPET_LIMIT);
-            record_delivery(
-                pool,
-                &webhook.id,
-                kind,
-                &body,
-                Some(status),
-                Some(snippet.as_str()),
-                None,
-            )
-            .await;
-        }
-        Err(e) => {
-            record_delivery(
-                pool,
-                &webhook.id,
-                kind,
-                &body,
-                None,
-                None,
-                Some(&e.to_string()),
-            )
-            .await;
-        }
-    }
+    let (status, error) = attempt(webhook, &body, policy, REQUEST_TIMEOUT).await;
+    record_delivery(
+        pool,
+        &webhook.id,
+        kind,
+        &body,
+        status,
+        error.map(DeliveryError::as_str),
+    )
+    .await;
 }
 
-fn truncate(s: &str, max: usize) -> String {
-    // Truncate at char boundaries so we never panic on multi-byte UTF-8.
-    if s.len() <= max {
-        return s.to_string();
+/// One send attempt, no database. Returns only what may be recorded.
+async fn attempt(
+    webhook: &WebhookRow,
+    body: &str,
+    policy: AddrPolicy,
+    timeout: Duration,
+) -> (Option<i32>, Option<DeliveryError>) {
+    let dest = match webhook_egress::vet_destination(&webhook.url, policy, timeout).await {
+        Ok(d) => d,
+        Err(e) => {
+            if e == DeliveryError::BlockedAddress {
+                // No URL (it may embed a credential) and no address.
+                tracing::warn!(webhook_id = %webhook.id, "webhook delivery refused: blocked destination");
+            }
+            return (None, Some(e));
+        }
+    };
+    let client = match webhook_egress::delivery_client(&dest, timeout) {
+        Ok(c) => c,
+        Err(_) => return (None, Some(DeliveryError::Other)),
+    };
+    match build_request(&client, webhook, body).send().await {
+        Ok(resp) => {
+            let status = resp.status();
+            // Dropped unread: the body is never consumed or stored.
+            drop(resp);
+            (
+                Some(i32::from(status.as_u16())),
+                status
+                    .is_redirection()
+                    .then_some(DeliveryError::RedirectNotFollowed),
+            )
+        }
+        Err(e) => (None, Some(DeliveryError::from_reqwest(&e))),
     }
-    let mut end = max;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s[..end].to_string()
 }
 
 // ── Overdue digest ─────────────────────────────────────────────────────────
@@ -1741,21 +1774,19 @@ async fn record_delivery(
     kind: &str,
     payload: &str,
     http_status: Option<i32>,
-    response: Option<&str>,
     error: Option<&str>,
 ) {
     let res = sqlx::query(
         r#"
         INSERT INTO webhook_deliveries
-            (webhook_id, kind, payload, http_status, response, error)
-        VALUES ($1, $2, $3, $4, $5, $6)
+            (webhook_id, kind, payload, http_status, error)
+        VALUES ($1, $2, $3, $4, $5)
         "#,
     )
     .bind(webhook_id)
     .bind(kind)
     .bind(payload)
     .bind(http_status)
-    .bind(response)
     .bind(error)
     .execute(pool)
     .await;
@@ -2017,7 +2048,7 @@ mod audit_tests {
         seed_user(&pool, "root").await;
         let (state, _dir) = app_state(pool.clone());
         // Nothing listens here: the delivery fails fast and is only logged.
-        let hook = make(&state, "http://127.0.0.1:1/hook", "").await.unwrap();
+        let hook = make(&state, "http://hook.invalid/hook", "").await.unwrap();
         let res = test_handler(
             State(state.clone()),
             admin(),
@@ -2043,7 +2074,7 @@ mod audit_tests {
     ) {
         seed_user(&pool, "root").await;
         let (state, _dir) = app_state(pool.clone());
-        let hook = make(&state, "http://127.0.0.1:1/hook", "").await.unwrap();
+        let hook = make(&state, "http://hook.invalid/hook", "").await.unwrap();
         fail_audit_inserts(&pool, &["webhook.test"]).await;
         let res = test_handler(
             State(state.clone()),
@@ -2427,7 +2458,7 @@ mod audit_tests {
         // Parent row with a valid secret; the short one lives only in memory.
         let hook = make_mode(
             &state,
-            &format!("http://{addr}/hook"),
+            "https://example.invalid/hook",
             &long_secret(),
             Some("v3"),
         )
@@ -2441,6 +2472,9 @@ mod audit_tests {
         .await
         .unwrap();
         row.secret = long_secret()[..10].to_string();
+        // The listener is loopback (rejected at create); only the in-memory
+        // row points there, so zero hits proves the signing refusal.
+        row.url = format!("http://{addr}/hook");
         let event = WebhookEvent {
             kind: "assigned".into(),
             title: "t".into(),
@@ -2449,7 +2483,7 @@ mod audit_tests {
             fields: Vec::new(),
             items: Vec::new(),
         };
-        deliver_one(&pool, &row, &event).await;
+        deliver_one_with(&pool, &row, &event, AddrPolicy::AllowLoopback).await;
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         task.abort();
         assert_eq!(hits.load(Ordering::SeqCst), 0);
@@ -2485,6 +2519,226 @@ mod audit_tests {
             .await,
         );
         assert!(msg.contains("signatureVersions"));
+    }
+
+    fn sample_event() -> WebhookEvent {
+        WebhookEvent {
+            kind: "assigned".into(),
+            title: "t".into(),
+            body: "b".into(),
+            color: "#000000".into(),
+            fields: Vec::new(),
+            items: Vec::new(),
+        }
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs Postgres (DATABASE_URL)"]
+    async fn create_and_update_reject_blocked_destinations(pool: sqlx::PgPool) {
+        seed_user(&pool, "root").await;
+        let (state, _dir) = app_state(pool.clone());
+        for u in [
+            "http://127.0.0.1:1/x",
+            "http://169.254.169.254/latest/",
+            "http://localhost/x",
+            "http://[::1]/x",
+            "http://[fd00:ec2::254]/x",
+        ] {
+            let msg = bad_request(make_mode(&state, u, "", None).await);
+            assert_eq!(msg, webhook_egress::UrlRejection::BlockedHost.message());
+        }
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM webhooks")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(n, 0);
+        assert!(audit_rows(&pool, "webhook.create").await.is_empty());
+        make(&state, "http://10.1.2.3/hook", "").await.unwrap();
+        assert_eq!(audit_rows(&pool, "webhook.create").await.len(), 1);
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs Postgres (DATABASE_URL)"]
+    async fn update_without_url_keeps_a_legacy_blocked_url_editable(pool: sqlx::PgPool) {
+        seed_user(&pool, "root").await;
+        let (state, _dir) = app_state(pool.clone());
+        sqlx::query("INSERT INTO webhooks (id, name, url, secret, kinds, enabled, flavor, created_by) VALUES ('w1', 'n', 'http://127.0.0.1:9/x', '', ARRAY['assigned'], TRUE, 'slack', 'root')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        patch(
+            &state,
+            "w1",
+            UpdateRequest {
+                enabled: Some(false),
+                ..no_change()
+            },
+        )
+        .await
+        .unwrap();
+        let res = patch(
+            &state,
+            "w1",
+            UpdateRequest {
+                url: Some("http://127.0.0.2/x".into()),
+                ..no_change()
+            },
+        )
+        .await;
+        assert_eq!(res.err(), Some(StatusCode::BAD_REQUEST));
+        for u in ["http://[::1]/x", "http://[fd00:ec2::254]/x"] {
+            let res = patch(
+                &state,
+                "w1",
+                UpdateRequest {
+                    url: Some(u.into()),
+                    ..no_change()
+                },
+            )
+            .await;
+            assert_eq!(res.err(), Some(StatusCode::BAD_REQUEST), "{u}");
+            let stored: String = sqlx::query_scalar("SELECT url FROM webhooks WHERE id = 'w1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(stored, "http://127.0.0.1:9/x", "{u}");
+        }
+        let ok = patch(
+            &state,
+            "w1",
+            UpdateRequest {
+                url: Some("http://10.1.2.3/hook".into()),
+                ..no_change()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok.url, "http://10.1.2.3/hook");
+        let stored: String = sqlx::query_scalar("SELECT url FROM webhooks WHERE id = 'w1'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(stored, "http://10.1.2.3/hook");
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs Postgres (DATABASE_URL)"]
+    async fn migration_053_scrubs_legacy_bodies_and_raw_errors(pool: sqlx::PgPool) {
+        seed_user(&pool, "root").await;
+        let (state, _dir) = app_state(pool.clone());
+        let (url, _) = creds();
+        let hook = make(&state, &url, "").await.unwrap();
+        let legacy = "error sending request for url (http://10.0.0.1/): tcp connect error";
+        for (resp, err) in [
+            (Some("BODY"), Some(legacy)),
+            (None, Some("timeout")),
+            (None, Some(SIGNING_REFUSAL_V3_SHORT_SECRET)),
+            (Some("BODY2"), None),
+        ] {
+            sqlx::query("INSERT INTO webhook_deliveries (webhook_id, kind, payload, response, error) VALUES ($1, 'assigned', '{}', $2, $3)")
+                .bind(&hook.id)
+                .bind(resp)
+                .bind(err)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        sqlx::raw_sql(include_str!(
+            "../../migrations/053_scrub_webhook_delivery_bodies.sql"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let rows: Vec<(Option<String>, Option<String>)> =
+            sqlx::query_as("SELECT response, error FROM webhook_deliveries ORDER BY id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            rows,
+            [
+                (None, Some("other".to_string())),
+                (None, Some("timeout".to_string())),
+                (None, Some(SIGNING_REFUSAL_V3_SHORT_SECRET.to_string())),
+                (None, None),
+            ]
+        );
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs Postgres (DATABASE_URL)"]
+    async fn deliveries_never_expose_a_body_or_raw_error(pool: sqlx::PgPool) {
+        seed_user(&pool, "root").await;
+        let (state, _dir) = app_state(pool.clone());
+        let (url, _) = creds();
+        let hook = make(&state, &url, "").await.unwrap();
+        for e in [
+            "error sending request for url (http://10.0.0.1/): tcp connect error",
+            "timeout",
+        ] {
+            sqlx::query("INSERT INTO webhook_deliveries (webhook_id, kind, payload, response, error) VALUES ($1, 'assigned', '{}', 'SECRET', $2)")
+                .bind(&hook.id)
+                .bind(e)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let Json(rows) =
+            list_deliveries_handler(State(state.clone()), admin(), Path(hook.id.clone()))
+                .await
+                .unwrap();
+        let text = serde_json::to_string(&rows).unwrap();
+        assert!(
+            !text.contains("SECRET") && !text.contains("response"),
+            "{text}"
+        );
+        let mut errs: Vec<_> = rows.iter().filter_map(|r| r.error.clone()).collect();
+        errs.sort();
+        assert_eq!(errs, ["other", "timeout"]);
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs Postgres (DATABASE_URL)"]
+    async fn deliver_one_records_only_status_and_category(pool: sqlx::PgPool) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        seed_user(&pool, "root").await;
+        let (state, _dir) = app_state(pool.clone());
+        let (url, _) = creds();
+        let hook = make(&state, &url, "").await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nSECRET",
+                    )
+                    .await;
+            }
+        });
+        let mut row = sqlx::query_as::<_, WebhookRow>(
+            "SELECT id, name, url, secret, kinds, enabled, flavor, signature_versions, created_by, created_at FROM webhooks WHERE id = $1",
+        )
+        .bind(&hook.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        row.url = format!("http://{addr}/hook");
+        let ev = sample_event();
+        deliver_one_with(&pool, &row, &ev, AddrPolicy::AllowLoopback).await;
+        deliver_one(&pool, &row, &ev).await;
+        task.abort();
+        let rows: Vec<(Option<i32>, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT http_status, response, error FROM webhook_deliveries ORDER BY id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], (Some(200), None, None));
+        assert_eq!(rows[1], (None, None, Some("blocked_address".to_string())));
     }
 }
 
@@ -3304,5 +3558,251 @@ mod recipe_tests {
         let v = serde_json::to_value(WebhookView::from(row("s"))).unwrap();
         assert_eq!(v["signed"], true);
         assert!(v.get("secret").is_none());
+    }
+}
+
+#[cfg(test)]
+mod egress_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const T: Duration = Duration::from_secs(5);
+
+    /// Plain-http test destination. Webhooks deliberately allow http (intranet
+    /// receivers); every URL built here is blocked or unresolvable before any
+    /// connection is made.
+    fn http_url(authority_and_path: &str) -> String {
+        format!("http://{authority_and_path}")
+    }
+
+    fn hook(url: &str) -> WebhookRow {
+        WebhookRow {
+            id: "w1".into(),
+            name: "n".into(),
+            url: url.into(),
+            secret: String::new(),
+            kinds: vec!["assigned".into()],
+            enabled: true,
+            flavor: "slack".into(),
+            signature_versions: "all".into(),
+            created_by: "root".into(),
+            created_at: Utc::now(),
+        }
+    }
+
+    /// Accepts connections, counts them, replies with `reply`, and returns
+    /// the first request head seen.
+    async fn serve(
+        reply: String,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<AtomicUsize>,
+        Arc<std::sync::Mutex<String>>,
+    ) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let head = Arc::new(std::sync::Mutex::new(String::new()));
+        let (h, hd) = (hits.clone(), head.clone());
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                h.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0u8; 8192];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                if let Ok(mut g) = hd.lock() {
+                    if g.is_empty() {
+                        *g = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    }
+                }
+                let _ = s.write_all(reply.as_bytes()).await;
+            }
+        });
+        (addr, hits, head)
+    }
+
+    #[tokio::test]
+    async fn a_redirect_is_not_followed() {
+        for code in [301, 302, 303, 307, 308] {
+            let (b, b_hits, _) = serve("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".into()).await;
+            let (a, _, _) = serve(format!(
+                "HTTP/1.1 {code} X\r\nLocation: http://{b}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ))
+            .await;
+            let r = attempt(
+                &hook(&format!("http://{a}/h")),
+                "{}",
+                AddrPolicy::AllowLoopback,
+                T,
+            )
+            .await;
+            assert_eq!(r, (Some(code), Some(DeliveryError::RedirectNotFollowed)));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(b_hits.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn strict_policy_never_connects_to_loopback() {
+        let (a, hits, _) = serve("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".into()).await;
+        for u in [
+            format!("http://{a}/"),
+            format!("http://localhost:{}/", a.port()),
+        ] {
+            let r = attempt(&hook(&u), "{}", AddrPolicy::Strict, T).await;
+            assert_eq!(r, (None, Some(DeliveryError::BlockedAddress)), "{u}");
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_stored_blocked_literal_is_refused_at_send() {
+        for u in [
+            http_url("169.254.169.254/latest/"),
+            http_url("[::ffff:127.0.0.1]:9/"),
+        ] {
+            let r = attempt(&hook(&u), "{}", AddrPolicy::Strict, T).await;
+            assert_eq!(r, (None, Some(DeliveryError::BlockedAddress)), "{u}");
+        }
+    }
+
+    #[tokio::test]
+    async fn pinned_hostname_delivery_works() {
+        let (a, _, head) =
+            serve("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()).await;
+        let r = attempt(
+            &hook(&format!("http://localhost:{}/hook", a.port())),
+            "{}",
+            AddrPolicy::AllowLoopback,
+            T,
+        )
+        .await;
+        assert_eq!(r, (Some(200), None));
+        let h = head.lock().unwrap().to_ascii_lowercase();
+        assert!(h.contains(&format!("host: localhost:{}", a.port())), "{h}");
+    }
+
+    #[tokio::test]
+    async fn tls_failure_is_categorised() {
+        let (a, _, _) = serve("not tls at all, just plaintext garbage\r\n".into()).await;
+        let r = attempt(
+            &hook(&format!("https://localhost:{}/", a.port())),
+            "{}",
+            AddrPolicy::AllowLoopback,
+            T,
+        )
+        .await;
+        assert_eq!(r, (None, Some(DeliveryError::Tls)));
+    }
+
+    #[tokio::test]
+    async fn refused_connection_is_connect() {
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let r = attempt(
+            &hook(&format!("http://127.0.0.1:{port}/")),
+            "{}",
+            AddrPolicy::AllowLoopback,
+            T,
+        )
+        .await;
+        assert_eq!(r, (None, Some(DeliveryError::Connect)));
+    }
+
+    #[tokio::test]
+    async fn silent_receiver_is_timeout() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok(c) = l.accept().await {
+                held.push(c);
+            }
+        });
+        let r = attempt(
+            &hook(&format!("http://{addr}/")),
+            "{}",
+            AddrPolicy::AllowLoopback,
+            Duration::from_millis(300),
+        )
+        .await;
+        task.abort();
+        assert_eq!(r, (None, Some(DeliveryError::Timeout)));
+    }
+
+    #[tokio::test]
+    async fn deny_all_resolver_fails_closed() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        let task = tokio::spawn(async move {
+            while l.accept().await.is_ok() {
+                h.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        // Literal destination: no pinned override, so the name must go to
+        // the fallback resolver, which must refuse.
+        let client =
+            webhook_egress::delivery_client(&webhook_egress::Destination::Literal, T).unwrap();
+        let err = client
+            .post(format!("http://localhost:{port}/"))
+            .send()
+            .await
+            .unwrap_err();
+        assert_eq!(DeliveryError::from_reqwest(&err), DeliveryError::Connect);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        task.abort();
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn unresolvable_host_is_connect() {
+        let r = attempt(
+            &hook(&http_url("nope.invalid/")),
+            "{}",
+            AddrPolicy::Strict,
+            T,
+        )
+        .await;
+        assert!(
+            matches!(
+                r,
+                (None, Some(DeliveryError::Connect)) | (None, Some(DeliveryError::Timeout))
+            ),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn public_error_allow_list() {
+        assert_eq!(public_error(None), None);
+        for c in DeliveryError::ALL {
+            assert_eq!(
+                public_error(Some(c.as_str().into())).as_deref(),
+                Some(c.as_str())
+            );
+        }
+        assert_eq!(
+            public_error(Some(SIGNING_REFUSAL_V3_SHORT_SECRET.into())).as_deref(),
+            Some(SIGNING_REFUSAL_V3_SHORT_SECRET)
+        );
+        assert_eq!(
+            public_error(Some("error sending request for url (http://x/)".into())).as_deref(),
+            Some("other")
+        );
+    }
+
+    /// The scrub migration's allow-list must match the Rust allow-list.
+    #[test]
+    fn scrub_migration_lists_every_allowed_error() {
+        let sql = include_str!("../../migrations/053_scrub_webhook_delivery_bodies.sql");
+        for c in DeliveryError::ALL {
+            assert!(sql.contains(&format!("'{}'", c.as_str())), "{}", c.as_str());
+        }
+        assert!(sql.contains(&format!("'{SIGNING_REFUSAL_V3_SHORT_SECRET}'")));
     }
 }

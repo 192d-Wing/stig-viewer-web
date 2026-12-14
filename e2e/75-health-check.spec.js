@@ -1,5 +1,10 @@
 import { test, expect } from "@playwright/test";
-import { resetDb, setUserRole, BACKEND } from "./helpers.js";
+import {
+  resetDb,
+  setUserRole,
+  BACKEND,
+  startCaptureServer,
+} from "./helpers.js";
 
 /**
  * Deep /api/health endpoint.
@@ -10,7 +15,7 @@ import { resetDb, setUserRole, BACKEND } from "./helpers.js";
  *   * the happy path (no auth header at all)
  *   * the scheduler-degraded path via the inject-error test endpoint
  *   * the webhook-degraded path via firing a webhook at a port that
- *     refuses every connection (127.0.0.1:1)
+ *     cannot be resolved (webhook-unreachable.invalid)
  *
  * We deliberately avoid the "all webhook attempts failed" case — that
  * would flip the top-level status to `error` (HTTP 503) and any test
@@ -19,7 +24,7 @@ import { resetDb, setUserRole, BACKEND } from "./helpers.js";
 
 // Same trick used by 37-webhooks.spec.js: port 1 is reserved and the
 // reqwest POST errors out, leaving a delivery row with `error` populated.
-const UNREACHABLE_URL = "http://127.0.0.1:1/webhook";
+const UNREACHABLE_URL = "http://webhook-unreachable.invalid/webhook";
 
 async function ensureUser(request, name) {
   const res = await request.get(`${BACKEND}/api/users/me`, {
@@ -215,6 +220,8 @@ test.describe("Deep /api/health", () => {
     // Create a webhook pointed at a refused port. Firing /test against
     // it writes a delivery row with `error` populated by the reqwest
     // connection-refused error.
+    const capture = await startCaptureServer();
+    try {
     const broken = await request
       .post(`${BACKEND}/api/webhooks`, {
         headers: { "X-User-Id": "alice", "Content-Type": "application/json" },
@@ -225,7 +232,9 @@ test.describe("Deep /api/health", () => {
         return r.json();
       });
 
-    // Create a second webhook pointed at /api/health itself. The
+    // Create a second webhook pointed at a capture server (loopback
+    // targets are rejected, so the receiver is reached via
+    // host.docker.internal; container-backend only). The
     // dispatcher only flips a row to `error` when the request itself
     // fails — a 200 reply leaves `error` null even though the body
     // isn't a Slack endpoint. This gives us a deterministic success
@@ -234,7 +243,7 @@ test.describe("Deep /api/health", () => {
     const working = await request
       .post(`${BACKEND}/api/webhooks`, {
         headers: { "X-User-Id": "alice", "Content-Type": "application/json" },
-        data: { name: "ok", url: `${BACKEND}/api/health` },
+        data: { name: "ok", url: capture.url },
       })
       .then((r) => {
         expect(r.status()).toBe(201);
@@ -287,5 +296,8 @@ test.describe("Deep /api/health", () => {
     // never `error` since no scheduler tick errored in this test).
     expect(body.checks.webhooks.status).toBe("degraded");
     expect(body.status).toBe("degraded");
+    } finally {
+      await capture.close();
+    }
   });
 });

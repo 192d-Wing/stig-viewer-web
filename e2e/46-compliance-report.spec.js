@@ -76,7 +76,7 @@ test.describe("Continuous compliance report", () => {
         headers: { "X-User-Id": "alice", "Content-Type": "application/json" },
         data: {
           name: "compliance",
-          url: "http://127.0.0.1:1/compliance",
+          url: "http://webhook-unreachable.invalid/compliance",
           kinds: ["compliance_report"],
         },
       })
@@ -98,9 +98,9 @@ test.describe("Continuous compliance report", () => {
     }
     expect(rows.length).toBeGreaterThan(0);
     expect(rows[0].kind).toBe("compliance_report");
-    // 127.0.0.1:1 is intentionally unroutable so we expect an error,
+    // The .invalid host never resolves so we expect an error,
     // not an http_status.
-    expect(rows[0].error || rows[0].response).toBeTruthy();
+    expect(rows[0].error).toBeTruthy();
   });
 
   test("API: kinds=['compliance_report'] passes the kinds validation", async ({
@@ -111,7 +111,7 @@ test.describe("Continuous compliance report", () => {
       headers: { "X-User-Id": "alice", "Content-Type": "application/json" },
       data: {
         name: "ok",
-        url: "http://127.0.0.1:1/x",
+        url: "http://webhook-unreachable.invalid/x",
         kinds: ["compliance_report"],
       },
     });
