@@ -173,7 +173,7 @@ mod tests {
         sha2::Sha256,
         signature::{RandomizedSigner, SignatureEncoding, Signer},
         traits::PublicKeyParts,
-        RsaPrivateKey,
+        PrivateKey,
     };
 
     const MSG: &[u8] = b"header.payload";
@@ -184,21 +184,21 @@ mod tests {
         b
     }
 
-    fn rsa_pair(bits: usize) -> (RsaPrivateKey, JwsVerifyKey) {
-        let sk = RsaPrivateKey::new(&mut rsa::rand_core::OsRng, bits).unwrap();
-        let pk = JwsVerifyKey::rsa(&sk.n().to_bytes_be(), &sk.e().to_bytes_be()).unwrap();
+    fn rsa_pair(bits: usize) -> (PrivateKey, JwsVerifyKey) {
+        let sk = PrivateKey::new(&mut crate::crypto::rand::TestRng, bits).unwrap();
+        let pk = JwsVerifyKey::rsa(&sk.n_bytes(), &sk.e_bytes()).unwrap();
         (sk, pk)
     }
 
-    fn rs256(sk: &RsaPrivateKey, m: &[u8]) -> Vec<u8> {
+    fn rs256(sk: &PrivateKey, m: &[u8]) -> Vec<u8> {
         pkcs1v15::SigningKey::<Sha256>::new(sk.clone())
             .sign(m)
             .to_vec()
     }
 
-    fn ps256(sk: &RsaPrivateKey, m: &[u8]) -> Vec<u8> {
+    fn ps256(sk: &PrivateKey, m: &[u8]) -> Vec<u8> {
         pss::SigningKey::<Sha256>::new(sk.clone())
-            .sign_with_rng(&mut rsa::rand_core::OsRng, m)
+            .sign_with_rng(&mut crate::crypto::rand::TestRng, m)
             .to_vec()
     }
 
@@ -317,26 +317,29 @@ mod tests {
     #[test]
     fn key_validation() {
         let (sk1024, _) = {
-            let sk = RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 1024).unwrap();
+            let sk = PrivateKey::new(&mut crate::crypto::rand::TestRng, 1024).unwrap();
             (sk, ())
         };
         assert!(matches!(
-            JwsVerifyKey::rsa(&sk1024.n().to_bytes_be(), &sk1024.e().to_bytes_be()),
+            JwsVerifyKey::rsa(&sk1024.n_bytes(), &sk1024.e_bytes()),
             Err(JwsError::InvalidKey(_))
         ));
         // Leading zeros on n are stripped before the size check.
         let (sk, _) = rsa_pair(2048);
         let mut padded = vec![0u8, 0u8];
-        padded.extend(sk.n().to_bytes_be());
-        let k = JwsVerifyKey::rsa(&padded, &sk.e().to_bytes_be()).unwrap();
+        padded.extend_from_slice(&sk.n_bytes());
+        let k = JwsVerifyKey::rsa(&padded, &sk.e_bytes()).unwrap();
         assert!(k.verify(JwsAlg::Rs256, MSG, &rs256(&sk, MSG)).is_ok());
         // Unusual public exponent: e = 3 is a valid RSA key and AWS-LC
         // accepts it, so it is not rejected here (only the modulus size is
         // gated). Documented behaviour; if AWS-LC ever refuses it, this fails.
-        let sk3 =
-            RsaPrivateKey::new_with_exp(&mut rsa::rand_core::OsRng, 2048, &rsa::BigUint::from(3u8))
-                .unwrap();
-        let k3 = JwsVerifyKey::rsa(&sk3.n().to_bytes_be(), &sk3.e().to_bytes_be()).unwrap();
+        let sk3 = PrivateKey::new_with_exp(
+            &mut crate::crypto::rand::TestRng,
+            2048,
+            rsa::BoxedUint::from(3u8),
+        )
+        .unwrap();
+        let k3 = JwsVerifyKey::rsa(&sk3.n_bytes(), &sk3.e_bytes()).unwrap();
         assert_eq!(
             k3.verify(JwsAlg::Rs256, MSG, &rs256(&sk3, MSG)),
             Ok(()),
@@ -344,10 +347,10 @@ mod tests {
         );
         // A zero-padded small modulus is still too small.
         let mut small = vec![0u8; 300];
-        small.extend(sk1024.n().to_bytes_be());
+        small.extend_from_slice(&sk1024.n_bytes());
         assert!(JwsVerifyKey::rsa(&small, &[1, 0, 1]).is_err());
         assert!(JwsVerifyKey::rsa(&[], &[1, 0, 1]).is_err());
-        assert!(JwsVerifyKey::rsa(&sk.n().to_bytes_be(), &[]).is_err());
+        assert!(JwsVerifyKey::rsa(&sk.n_bytes(), &[]).is_err());
 
         assert!(JwsVerifyKey::ec_p256(&rnd::<31>(), &rnd::<32>()).is_err());
         assert!(JwsVerifyKey::ec_p256(&rnd::<32>(), &rnd::<33>()).is_err());

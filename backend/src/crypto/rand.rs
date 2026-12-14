@@ -45,9 +45,47 @@ pub fn uuid_v4() -> uuid::Uuid {
     }
 }
 
+/// Test-only adapter so `rsa` (rand_core 0.10) can draw from `fill`.
+#[cfg(test)]
+pub(crate) struct TestRng;
+
+#[cfg(test)]
+impl rsa::rand_core::TryRng for TestRng {
+    type Error = core::convert::Infallible;
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        let mut b = [0u8; 4];
+        self.try_fill_bytes(&mut b)?;
+        Ok(u32::from_le_bytes(b))
+    }
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        let mut b = [0u8; 8];
+        self.try_fill_bytes(&mut b)?;
+        Ok(u64::from_le_bytes(b))
+    }
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        fill(dst).expect("rng");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl rsa::rand_core::TryCryptoRng for TestRng {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_rng_draws_differ_and_succeed() {
+        use rsa::rand_core::TryRng;
+        let mut r = TestRng;
+        let (mut a, mut b) = ([0u8; 32], [0u8; 32]);
+        r.try_fill_bytes(&mut a).unwrap();
+        r.try_fill_bytes(&mut b).unwrap();
+        assert_ne!(a, b);
+        assert!(r.try_next_u32().is_ok());
+        assert_ne!(r.try_next_u64().unwrap(), r.try_next_u64().unwrap());
+    }
 
     #[test]
     fn uuid_v4_has_version_and_variant() {

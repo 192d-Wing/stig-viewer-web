@@ -65,9 +65,10 @@ rcgen              = "0.13"
 # `oneshot` for router-level tests.
 tower              = { version = "0.5", features = ["util"] }
 # RustCrypto crates are test-only here: differential tests against src/crypto,
-# and RSA key generation/signing for the fake IdP and SAML fixtures. (They stay
-# in the lock file transitively via openidconnect and sqlx.)
-rsa                = { version = "0.9", features = ["sha2", "getrandom"] }
+# and RSA key generation/signing for the fake IdP and SAML fixtures. rsa 0.10 is
+# test-only; rsa 0.9 stays in the lock file via openidconnect, and sqlx-mysql is
+# a lock-only entry (not in the build graph).
+rsa                = { version = "0.10.0", features = ["pkcs1v15"] }
 sha2               = "0.10"
 hmac               = "0.12"
 ed25519-dalek      = "2"

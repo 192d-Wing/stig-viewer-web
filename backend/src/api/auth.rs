@@ -1100,8 +1100,8 @@ mod callback_flow_tests {
         let pt = EC.public_key().as_ref().to_vec();
         serde_json::from_value(serde_json::json!({"keys": [{
             "kty": "RSA", "use": "sig", "alg": "RS256", "kid": "k1",
-            "n": B64U.encode(pk.n().to_bytes_be()),
-            "e": B64U.encode(pk.e().to_bytes_be()),
+            "n": B64U.encode(pk.n_bytes()),
+            "e": B64U.encode(pk.e_bytes()),
         }, {
             "kty": "EC", "use": "sig", "crv": "P-256", "kid": "ec1",
             "x": B64U.encode(&pt[1..33]),
