@@ -365,27 +365,27 @@ pub(crate) mod fixtures {
         pkcs8::EncodePrivateKey,
         sha2::{Digest, Sha256, Sha384, Sha512},
         signature::{SignatureEncoding, Signer},
-        RsaPrivateKey,
+        PrivateKey,
     };
     use std::sync::OnceLock;
 
     pub const ACS: &str = "http://localhost:8080/auth/saml/acs";
     pub const SP: &str = "http://localhost:5173/saml/sp";
 
-    pub fn key() -> &'static (String, RsaPrivateKey) {
-        static K: OnceLock<(String, RsaPrivateKey)> = OnceLock::new();
+    pub fn key() -> &'static (String, PrivateKey) {
+        static K: OnceLock<(String, PrivateKey)> = OnceLock::new();
         K.get_or_init(gen_cert)
     }
 
-    pub fn gen_cert() -> (String, RsaPrivateKey) {
+    pub fn gen_cert() -> (String, PrivateKey) {
         gen_cert_bits(2048)
     }
 
-    pub fn gen_rsa(bits: usize) -> RsaPrivateKey {
-        RsaPrivateKey::new(&mut rsa::rand_core::OsRng, bits).unwrap()
+    pub fn gen_rsa(bits: usize) -> PrivateKey {
+        PrivateKey::new(&mut crate::crypto::rand::TestRng, bits).unwrap()
     }
 
-    pub fn gen_cert_bits(bits: usize) -> (String, RsaPrivateKey) {
+    pub fn gen_cert_bits(bits: usize) -> (String, PrivateKey) {
         let rsa = gen_rsa(bits);
         let pem = rsa
             .to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)
@@ -434,7 +434,7 @@ pub(crate) mod fixtures {
             }
         }
 
-        fn sign(self, rsa: &RsaPrivateKey, msg: &[u8]) -> Vec<u8> {
+        fn sign(self, rsa: &PrivateKey, msg: &[u8]) -> Vec<u8> {
             match self {
                 Hash::S256 => SigningKey::<Sha256>::new(rsa.clone()).sign(msg).to_vec(),
                 Hash::S384 => SigningKey::<Sha384>::new(rsa.clone()).sign(msg).to_vec(),
@@ -608,7 +608,7 @@ pub(crate) mod fixtures {
         id: &str,
         unsigned: &str,
         cert_pem: &str,
-        rsa: &RsaPrivateKey,
+        rsa: &PrivateKey,
         sig_alg: Hash,
         digest_alg: Hash,
     ) -> String {
@@ -1089,7 +1089,7 @@ mod tests {
         // rcgen cannot issue a certificate for a 1024-bit key, so test the size gate directly.
         let weak = gen_rsa(1024);
         use rsa::pkcs8::EncodePublicKey;
-        let spki = |k: &rsa::RsaPrivateKey| {
+        let spki = |k: &rsa::PrivateKey| {
             RsaVerifyKey::from_spki_der(k.to_public_key().to_public_key_der().unwrap().as_bytes())
                 .unwrap()
         };

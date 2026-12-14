@@ -406,7 +406,7 @@ mod tests {
         sha2::Sha256,
         signature::{RandomizedSigner, SignatureEncoding, Signer},
         traits::PublicKeyParts,
-        RsaPrivateKey,
+        PrivateKey,
     };
     use serde_json::{json, Value};
 
@@ -420,7 +420,7 @@ mod tests {
 
     /// One signing key of any supported type, with its JWK.
     enum TestSigner {
-        Rsa(Box<RsaPrivateKey>),
+        Rsa(Box<PrivateKey>),
         Ec(EcdsaKeyPair),
         Ed(EdKey),
     }
@@ -431,9 +431,9 @@ mod tests {
     }
 
     fn rsa_key(kid: Option<&str>, bits: usize) -> TestKey {
-        let sk = RsaPrivateKey::new(&mut rsa::rand_core::OsRng, bits).unwrap();
+        let sk = PrivateKey::new(&mut crate::crypto::rand::TestRng, bits).unwrap();
         let mut jwk = json!({"kty": "RSA", "use": "sig",
-            "n": B64U.encode(sk.n().to_bytes_be()), "e": B64U.encode(sk.e().to_bytes_be())});
+            "n": B64U.encode(sk.n_bytes()), "e": B64U.encode(sk.e_bytes())});
         if let Some(k) = kid {
             jwk["kid"] = k.into();
         }
@@ -477,7 +477,7 @@ mod tests {
             match &self.signer {
                 TestSigner::Rsa(sk) if alg == "PS256" => {
                     pss::SigningKey::<Sha256>::new((**sk).clone())
-                        .sign_with_rng(&mut rsa::rand_core::OsRng, input)
+                        .sign_with_rng(&mut crate::crypto::rand::TestRng, input)
                         .to_vec()
                 }
                 TestSigner::Rsa(sk) => pkcs1v15::SigningKey::<Sha256>::new((**sk).clone())
@@ -610,7 +610,7 @@ mod tests {
         ));
         // HS256 "signed" with the RSA modulus bytes as the key.
         let rk = match &k.signer {
-            TestSigner::Rsa(sk) => sk.n().to_bytes_be(),
+            TestSigner::Rsa(sk) => sk.n_bytes().to_vec(),
             _ => unreachable!(),
         };
         let hs = token("HS256", Some("k"), &claims_json(&n), |m| {

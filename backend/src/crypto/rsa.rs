@@ -97,17 +97,17 @@ mod tests {
         pkcs8::EncodePublicKey,
         sha2::Sha256,
         signature::{SignatureEncoding, Signer},
-        RsaPrivateKey,
+        PrivateKey,
     };
 
-    fn pair(bits: usize) -> (RsaPrivateKey, RsaVerifyKey) {
-        let sk = RsaPrivateKey::new(&mut rsa::rand_core::OsRng, bits).unwrap();
+    fn pair(bits: usize) -> (PrivateKey, RsaVerifyKey) {
+        let sk = PrivateKey::new(&mut crate::crypto::rand::TestRng, bits).unwrap();
         let der = sk.to_public_key().to_public_key_der().unwrap();
         let k = RsaVerifyKey::from_spki_der(der.as_bytes()).unwrap();
         (sk, k)
     }
 
-    fn sign(sk: &RsaPrivateKey, msg: &[u8]) -> Vec<u8> {
+    fn sign(sk: &PrivateKey, msg: &[u8]) -> Vec<u8> {
         SigningKey::<Sha256>::new(sk.clone()).sign(msg).to_vec()
     }
 
