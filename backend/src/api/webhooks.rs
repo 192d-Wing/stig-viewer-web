@@ -3570,6 +3570,13 @@ mod egress_tests {
 
     const T: Duration = Duration::from_secs(5);
 
+    /// Plain-http test destination. Webhooks deliberately allow http (intranet
+    /// receivers); every URL built here is blocked or unresolvable before any
+    /// connection is made.
+    fn http_url(authority_and_path: &str) -> String {
+        format!("http://{authority_and_path}")
+    }
+
     fn hook(url: &str) -> WebhookRow {
         WebhookRow {
             id: "w1".into(),
@@ -3652,10 +3659,10 @@ mod egress_tests {
     #[tokio::test]
     async fn a_stored_blocked_literal_is_refused_at_send() {
         for u in [
-            "http://169.254.169.254/latest/",
-            "http://[::ffff:127.0.0.1]:9/",
+            http_url("169.254.169.254/latest/"),
+            http_url("[::ffff:127.0.0.1]:9/"),
         ] {
-            let r = attempt(&hook(u), "{}", AddrPolicy::Strict, T).await;
+            let r = attempt(&hook(&u), "{}", AddrPolicy::Strict, T).await;
             assert_eq!(r, (None, Some(DeliveryError::BlockedAddress)), "{u}");
         }
     }
@@ -3754,7 +3761,13 @@ mod egress_tests {
 
     #[tokio::test]
     async fn unresolvable_host_is_connect() {
-        let r = attempt(&hook("http://nope.invalid/"), "{}", AddrPolicy::Strict, T).await;
+        let r = attempt(
+            &hook(&http_url("nope.invalid/")),
+            "{}",
+            AddrPolicy::Strict,
+            T,
+        )
+        .await;
         assert!(
             matches!(
                 r,
