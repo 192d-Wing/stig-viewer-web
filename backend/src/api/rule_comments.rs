@@ -1,7 +1,9 @@
 //! Per-rule threaded discussion.
 //!
-//! Auth-middleware-gated. Any authed user can read; only the comment's
-//! author can edit or delete it.
+//! Auth-middleware-gated. Any authenticated user may list comments. Create,
+//! edit, delete and reactions require `write` on the checklist's asset via
+//! `asset_acl::user_can`; edit and delete additionally require authorship.
+//! 403s are recorded as `authz.denied` by the `authz_audit` middleware.
 
 use axum::{
     extract::{Json, Path, State},
@@ -11,7 +13,11 @@ use axum::{
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::api::asset_acl;
 use crate::api::auth::AuthUser;
+use crate::api::checklists;
+use crate::db_assets;
+use crate::db_checklists;
 use crate::AppState;
 
 fn new_id() -> String {
@@ -111,9 +117,56 @@ async fn record_mentions(pool: &sqlx::PgPool, comment_id: &str, author_id: &str,
     }
 }
 
+/// Log the real error server-side; the response body stays empty so no
+/// driver or SQL detail reaches the client.
 fn err_500(e: impl std::fmt::Display) -> (StatusCode, String) {
-    tracing::error!("{e:#}");
-    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+    tracing::error!("rule_comments db error: {e:#}");
+    (StatusCode::INTERNAL_SERVER_ERROR, String::new())
+}
+
+/// Resolve the checklist and require `write` on its asset. 404 when the
+/// checklist or asset is missing; bare 403 when the caller lacks write.
+async fn require_write(
+    state: &AppState,
+    user: &AuthUser,
+    checklist_id: &str,
+) -> Result<db_checklists::ChecklistRow, (StatusCode, String)> {
+    let checklist = db_checklists::get_checklist(state.pool.as_ref(), checklist_id)
+        .await
+        .map_err(err_500)?
+        .ok_or_else(err_404)?;
+    let asset = db_assets::get_asset(state.pool.as_ref(), &checklist.asset_id)
+        .await
+        .map_err(err_500)?
+        .ok_or_else(err_404)?;
+    if !asset_acl::user_can(state.pool.as_ref(), &asset.id, user, "write").await {
+        return Err((StatusCode::FORBIDDEN, String::new()));
+    }
+    Ok(checklist)
+}
+
+/// `(checklist_id, author user_id)` of a comment, if it exists.
+async fn comment_scope(
+    pool: &sqlx::PgPool,
+    comment_id: &str,
+) -> Result<Option<(String, String)>, sqlx::Error> {
+    sqlx::query_as("SELECT checklist_id, user_id FROM rule_comments WHERE id = $1")
+        .bind(comment_id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// Trim and validate a comment body: non-empty and within the same cap as
+/// the other free-text rule fields.
+fn validate_body(raw: &str) -> Result<&str, (StatusCode, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(err_400("Comment body cannot be empty"));
+    }
+    if trimmed.len() > crate::api::checklist_save::MAX_TEXT_BYTES {
+        return Err(err_400("Comment body is too long"));
+    }
+    Ok(trimmed)
 }
 
 fn err_400(msg: &str) -> (StatusCode, String) {
@@ -282,10 +335,19 @@ pub async fn create_handler(
     Path((checklist_id, rule_id)): Path<(String, String)>,
     Json(body): Json<CommentBody>,
 ) -> Result<(StatusCode, Json<RuleCommentRow>), (StatusCode, String)> {
-    let trimmed = body.body.trim();
-    if trimmed.is_empty() {
-        return Err(err_400("Comment body cannot be empty"));
+    let checklist = require_write(&state, &user, &checklist_id).await?;
+
+    let mut stig = checklists::load_stig_json(&state, &checklist.stig_id)
+        .await
+        .map_err(|status| (status, String::new()))?;
+    let known = checklists::take_rules(&mut stig)
+        .iter()
+        .any(|r| r.get("id").and_then(|v| v.as_str()) == Some(rule_id.as_str()));
+    if !known {
+        return Err(err_404());
     }
+
+    let trimmed = validate_body(&body.body)?;
 
     let id = new_id();
     sqlx::query(
@@ -334,22 +396,16 @@ pub async fn update_handler(
     Path(id): Path<String>,
     Json(body): Json<CommentBody>,
 ) -> Result<Json<RuleCommentRow>, (StatusCode, String)> {
-    let trimmed = body.body.trim();
-    if trimmed.is_empty() {
-        return Err(err_400("Comment body cannot be empty"));
-    }
-
-    let owner: Option<(String,)> =
-        sqlx::query_as("SELECT user_id FROM rule_comments WHERE id = $1")
-            .bind(&id)
-            .fetch_optional(state.pool.as_ref())
-            .await
-            .map_err(err_500)?;
-
-    let owner_id = owner.ok_or_else(err_404)?.0;
+    let (checklist_id, owner_id) = comment_scope(state.pool.as_ref(), &id)
+        .await
+        .map_err(err_500)?
+        .ok_or_else(err_404)?;
+    require_write(&state, &user, &checklist_id).await?;
     if owner_id != user.id {
         return Err(err_403("Only the author can edit this comment"));
     }
+
+    let trimmed = validate_body(&body.body)?;
 
     sqlx::query(
         r#"
@@ -389,14 +445,11 @@ pub async fn delete_handler(
     Extension(user): Extension<AuthUser>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    let owner: Option<(String,)> =
-        sqlx::query_as("SELECT user_id FROM rule_comments WHERE id = $1")
-            .bind(&id)
-            .fetch_optional(state.pool.as_ref())
-            .await
-            .map_err(err_500)?;
-
-    let owner_id = owner.ok_or_else(err_404)?.0;
+    let (checklist_id, owner_id) = comment_scope(state.pool.as_ref(), &id)
+        .await
+        .map_err(err_500)?
+        .ok_or_else(err_404)?;
+    require_write(&state, &user, &checklist_id).await?;
     if owner_id != user.id {
         return Err(err_403("Only the author can delete this comment"));
     }
@@ -413,27 +466,23 @@ pub async fn delete_handler(
 // ── Reactions ──────────────────────────────────────────────────────────────
 
 /// POST /api/comments/:id/reactions — add the caller's reaction to a
-/// comment. Idempotent (`ON CONFLICT DO NOTHING`). 400 on unknown
-/// reaction type, 404 if the comment doesn't exist.
+/// comment. Idempotent (`ON CONFLICT DO NOTHING`). Requires `write` on the
+/// asset (403), 404 if the comment doesn't exist, 400 on unknown reaction
+/// type.
 pub async fn add_reaction_handler(
     State(state): State<AppState>,
     Extension(user): Extension<AuthUser>,
     Path(comment_id): Path<String>,
     Json(body): Json<ReactionBody>,
 ) -> Result<StatusCode, (StatusCode, String)> {
+    // Resolving the comment also gives a clean 404 instead of an FK 500.
+    let (checklist_id, _) = comment_scope(state.pool.as_ref(), &comment_id)
+        .await
+        .map_err(err_500)?
+        .ok_or_else(err_404)?;
+    require_write(&state, &user, &checklist_id).await?;
     if !is_allowed_reaction(&body.reaction) {
         return Err(err_400("Unknown reaction type"));
-    }
-
-    // Confirm the comment exists so we return 404 cleanly instead of
-    // letting the FK insert fail with a 500.
-    let exists: Option<(String,)> = sqlx::query_as("SELECT id FROM rule_comments WHERE id = $1")
-        .bind(&comment_id)
-        .fetch_optional(state.pool.as_ref())
-        .await
-        .map_err(err_500)?;
-    if exists.is_none() {
-        return Err(err_404());
     }
 
     sqlx::query(
@@ -454,12 +503,18 @@ pub async fn add_reaction_handler(
 }
 
 /// DELETE /api/comments/:id/reactions/:reaction — remove the caller's
-/// reaction. Idempotent (returns 204 even if no row matched).
+/// reaction. Requires `write` on the asset (403); 404 if the comment doesn't
+/// exist. Idempotent (204 even if no reaction row matched).
 pub async fn remove_reaction_handler(
     State(state): State<AppState>,
     Extension(user): Extension<AuthUser>,
     Path((comment_id, reaction)): Path<(String, String)>,
 ) -> Result<StatusCode, (StatusCode, String)> {
+    let (checklist_id, _) = comment_scope(state.pool.as_ref(), &comment_id)
+        .await
+        .map_err(err_500)?
+        .ok_or_else(err_404)?;
+    require_write(&state, &user, &checklist_id).await?;
     if !is_allowed_reaction(&reaction) {
         return Err(err_400("Unknown reaction type"));
     }
@@ -478,4 +533,338 @@ pub async fn remove_reaction_handler(
     .map_err(err_500)?;
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_fixtures::{
+        app_state, auth, seed_acl, seed_asset, seed_checklist, seed_user, RULES, STIG_ID,
+    };
+    use sqlx::PgPool;
+
+    async fn base(pool: &PgPool) -> (AppState, crate::test_fixtures::StigDir) {
+        for u in ["owner", "writer", "reader", "nosy"] {
+            seed_user(pool, u).await;
+        }
+        seed_asset(pool, "a1", "owner", false).await;
+        seed_acl(pool, "a1", "writer", "write").await;
+        seed_acl(pool, "a1", "reader", "read").await;
+        seed_checklist(pool, "c1", "a1", STIG_ID).await;
+        app_state(pool.clone())
+    }
+
+    async fn post(
+        state: &AppState,
+        user: AuthUser,
+        text: &str,
+    ) -> Result<(StatusCode, Json<RuleCommentRow>), (StatusCode, String)> {
+        create_handler(
+            State(state.clone()),
+            Extension(user),
+            Path(("c1".into(), RULES[0].into())),
+            Json(CommentBody { body: text.into() }),
+        )
+        .await
+    }
+
+    async fn count(pool: &PgPool, table: &str) -> i64 {
+        sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[test]
+    fn err_500_hides_detail() {
+        let (status, body) = err_500("secret detail");
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(body.is_empty());
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs Postgres (DATABASE_URL)"]
+    async fn create_requires_write(pool: PgPool) {
+        let (state, _dir) = base(&pool).await;
+        for u in ["nosy", "reader"] {
+            let err = post(&state, auth(u, "author"), "hi").await.unwrap_err();
+            assert_eq!(err, (StatusCode::FORBIDDEN, String::new()), "{u}");
+        }
+        assert_eq!(count(&pool, "rule_comments").await, 0);
+        for u in [
+            auth("owner", "author"),
+            auth("writer", "author"),
+            auth("x", "admin"),
+        ] {
+            if u.id == "x" {
+                seed_user(&pool, "x").await;
+            }
+            let (status, _) = post(&state, u, "hi").await.unwrap();
+            assert_eq!(status, StatusCode::CREATED);
+        }
+        assert_eq!(count(&pool, "rule_comments").await, 3);
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs Postgres (DATABASE_URL)"]
+    async fn denied_create_records_no_mention(pool: PgPool) {
+        let (state, _dir) = base(&pool).await;
+        let err = post(&state, auth("nosy", "author"), "@owner hi")
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
+        assert_eq!(count(&pool, "comment_mentions").await, 0);
+        assert_eq!(count(&pool, "rule_comments").await, 0);
+        let _ = post(&state, auth("writer", "author"), "@owner hi")
+            .await
+            .unwrap();
+        assert_eq!(count(&pool, "comment_mentions").await, 1);
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs Postgres (DATABASE_URL)"]
+    async fn create_missing_checklist_or_rule_is_404(pool: PgPool) {
+        let (state, _dir) = base(&pool).await;
+        let missing_cl = create_handler(
+            State(state.clone()),
+            Extension(auth("owner", "author")),
+            Path(("nope".into(), RULES[0].into())),
+            Json(CommentBody { body: "hi".into() }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(missing_cl.0, StatusCode::NOT_FOUND);
+        let missing_rule = create_handler(
+            State(state.clone()),
+            Extension(auth("owner", "author")),
+            Path(("c1".into(), "SV-999r1_rule".into())),
+            Json(CommentBody { body: "hi".into() }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(missing_rule.0, StatusCode::NOT_FOUND);
+        assert_eq!(count(&pool, "rule_comments").await, 0);
+    }
+
+    async fn react(
+        state: &AppState,
+        u: &str,
+        id: &str,
+    ) -> Result<StatusCode, (StatusCode, String)> {
+        add_reaction_handler(
+            State(state.clone()),
+            Extension(auth(u, "author")),
+            Path(id.into()),
+            Json(ReactionBody {
+                reaction: "check".into(),
+            }),
+        )
+        .await
+    }
+
+    async fn unreact(
+        state: &AppState,
+        u: &str,
+        id: &str,
+    ) -> Result<StatusCode, (StatusCode, String)> {
+        remove_reaction_handler(
+            State(state.clone()),
+            Extension(auth(u, "author")),
+            Path((id.into(), "check".into())),
+        )
+        .await
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs Postgres (DATABASE_URL)"]
+    async fn reactions_require_write(pool: PgPool) {
+        let (state, _dir) = base(&pool).await;
+        let (_, Json(c)) = post(&state, auth("owner", "author"), "hi").await.unwrap();
+        for u in ["nosy", "reader"] {
+            assert_eq!(
+                react(&state, u, &c.id).await.unwrap_err().0,
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                unreact(&state, u, &c.id).await.unwrap_err().0,
+                StatusCode::FORBIDDEN
+            );
+        }
+        assert_eq!(count(&pool, "comment_reactions").await, 0);
+        assert_eq!(
+            react(&state, "writer", &c.id).await.unwrap(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(count(&pool, "comment_reactions").await, 1);
+        // Denied removal leaves the row alone.
+        assert!(unreact(&state, "nosy", &c.id).await.is_err());
+        assert_eq!(count(&pool, "comment_reactions").await, 1);
+        assert_eq!(
+            unreact(&state, "writer", &c.id).await.unwrap(),
+            StatusCode::NO_CONTENT
+        );
+        // Removing an absent reaction on a real comment stays 204.
+        assert_eq!(
+            unreact(&state, "writer", &c.id).await.unwrap(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            react(&state, "writer", "nope").await.unwrap_err().0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            unreact(&state, "writer", "nope").await.unwrap_err().0,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs Postgres (DATABASE_URL)"]
+    async fn edit_delete_require_author_and_write(pool: PgPool) {
+        let (state, _dir) = base(&pool).await;
+        let (_, Json(c)) = post(&state, auth("writer", "author"), "orig")
+            .await
+            .unwrap();
+        let edit = |u: &'static str| {
+            let state = state.clone();
+            let id = c.id.clone();
+            async move {
+                update_handler(
+                    State(state),
+                    Extension(auth(u, "author")),
+                    Path(id),
+                    Json(CommentBody { body: "new".into() }),
+                )
+                .await
+            }
+        };
+        let del = |u: &'static str| {
+            let state = state.clone();
+            let id = c.id.clone();
+            async move { delete_handler(State(state), Extension(auth(u, "author")), Path(id)).await }
+        };
+        sqlx::query("DELETE FROM asset_acl WHERE asset_id = 'a1' AND user_id = 'writer'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            edit("writer").await.unwrap_err(),
+            (StatusCode::FORBIDDEN, String::new())
+        );
+        assert_eq!(
+            del("writer").await.unwrap_err(),
+            (StatusCode::FORBIDDEN, String::new())
+        );
+        let body: String = sqlx::query_scalar("SELECT body FROM rule_comments WHERE id = $1")
+            .bind(&c.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(body, "orig");
+        seed_acl(&pool, "a1", "writer", "write").await;
+        // Owner has write but is not the author.
+        let e = edit("owner").await.unwrap_err();
+        assert_eq!(e.0, StatusCode::FORBIDDEN);
+        assert!(e.1.contains("author"));
+        assert_eq!(del("owner").await.unwrap_err().0, StatusCode::FORBIDDEN);
+        let _ = edit("writer").await.unwrap();
+        assert_eq!(del("writer").await.unwrap(), StatusCode::NO_CONTENT);
+        assert_eq!(count(&pool, "rule_comments").await, 0);
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs Postgres (DATABASE_URL)"]
+    async fn missing_comment_edit_delete_are_404(pool: PgPool) {
+        let (state, _dir) = base(&pool).await;
+        let e = update_handler(
+            State(state.clone()),
+            Extension(auth("owner", "author")),
+            Path("nope".into()),
+            Json(CommentBody { body: "x".into() }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.0, StatusCode::NOT_FOUND);
+        let d = delete_handler(
+            State(state.clone()),
+            Extension(auth("owner", "author")),
+            Path("nope".into()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(d.0, StatusCode::NOT_FOUND);
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs Postgres (DATABASE_URL)"]
+    async fn invalid_input_from_a_writer_is_400_and_writes_nothing(pool: PgPool) {
+        let (state, _dir) = base(&pool).await;
+        let w = || auth("writer", "author");
+        assert_eq!(
+            post(&state, w(), "   ").await.unwrap_err().0,
+            StatusCode::BAD_REQUEST
+        );
+        let long = "x".repeat(crate::api::checklist_save::MAX_TEXT_BYTES + 1);
+        assert_eq!(
+            post(&state, w(), &long).await.unwrap_err().0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(count(&pool, "rule_comments").await, 0);
+        let max = "x".repeat(crate::api::checklist_save::MAX_TEXT_BYTES);
+        let (_, Json(c)) = post(&state, w(), &max).await.unwrap();
+        // Oversized edit is rejected and leaves the body alone.
+        let e = update_handler(
+            State(state.clone()),
+            Extension(w()),
+            Path(c.id.clone()),
+            Json(CommentBody { body: long }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.0, StatusCode::BAD_REQUEST);
+        let len: i32 = sqlx::query_scalar("SELECT LENGTH(body) FROM rule_comments WHERE id = $1")
+            .bind(&c.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(len as usize, max.len());
+        // Unknown reaction values are 400 and write nothing.
+        let r = add_reaction_handler(
+            State(state.clone()),
+            Extension(w()),
+            Path(c.id.clone()),
+            Json(ReactionBody {
+                reaction: "fire".into(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(r.0, StatusCode::BAD_REQUEST);
+        let r = remove_reaction_handler(
+            State(state.clone()),
+            Extension(w()),
+            Path((c.id.clone(), "fire".into())),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(r.0, StatusCode::BAD_REQUEST);
+        assert_eq!(count(&pool, "comment_reactions").await, 0);
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs Postgres (DATABASE_URL)"]
+    async fn list_is_open(pool: PgPool) {
+        let (state, _dir) = base(&pool).await;
+        let _ = post(&state, auth("owner", "author"), "hi").await.unwrap();
+        for u in [auth("nosy", "author"), auth("v", "viewer")] {
+            let Json(rows) = list_handler(
+                State(state.clone()),
+                Extension(u),
+                Path(("c1".into(), RULES[0].into())),
+            )
+            .await
+            .unwrap();
+            assert_eq!(rows.len(), 1);
+        }
+    }
 }
