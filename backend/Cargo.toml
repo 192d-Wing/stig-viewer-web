@@ -39,7 +39,7 @@ tracing            = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow             = "1"
 uuid               = { version = "1", features = ["v5"] }
-openidconnect      = { version = "4", features = ["reqwest"], default-features = false }
+openidconnect      = { version = "4.1", features = ["reqwest"], default-features = false }
 axum-extra         = { version = "0.9", features = ["cookie"] }
 url                = "2"
 time               = "0.3"
@@ -71,4 +71,4 @@ tower              = { version = "0.5", features = ["util"] }
 rsa                = { version = "0.10.0", features = ["pkcs1v15"] }
 sha2               = "0.10"
 hmac               = "0.12"
-ed25519-dalek      = "2"
+ed25519-dalek      = "3"
