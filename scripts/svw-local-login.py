@@ -1,14 +1,13 @@
 """End-to-end OIDC login through Caddy -> app -> Keycloak for scripts/svw-local.sh,
-using the generated test user from <state>/credentials.txt. Prints each hop;
-never prints the password.  Usage: python3 -I svw-local-login.py <state-dir>"""
-import http.cookiejar, json, re, ssl, sys, urllib.parse, urllib.request, html
+using the generated test user. Prints each hop; never prints the password.
+Run from the state directory: reads credentials.txt and caddy-root.crt there."""
+import http.cookiejar, json, re, ssl, urllib.error, urllib.parse, urllib.request, html
 from pathlib import Path
 
-state = Path(sys.argv[1])
-creds = dict(l.split(":", 1) for l in (state / "credentials.txt").read_text().splitlines())
-creds = {k.strip(): v.strip() for k, v in creds.items()}
+lines = Path("credentials.txt").read_text().splitlines()
+creds = {k.strip(): v.strip() for k, v in (line.split(":", 1) for line in lines)}
 app = creds["App"]
-ctx = ssl.create_default_context(cafile=str(state / "caddy-root.crt"))
+ctx = ssl.create_default_context(cafile="caddy-root.crt")
 jar = http.cookiejar.CookieJar()
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):

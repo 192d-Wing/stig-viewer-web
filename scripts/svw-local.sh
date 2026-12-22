@@ -44,7 +44,7 @@ note() { echo "== $*"; }
 
 case "$CRYPTO" in non-fips|fips) ;; *) die "CRYPTO must be non-fips or fips" ;; esac
 for n in "$NET" "$PG" "$KC" "$APP" "$CADDY"; do
-  case "$n" in stig-viewer-web*|web-layout-redesign*) die "refusing dev-stack name $n" ;; esac
+  case "$n" in stig-viewer-web*|web-layout-redesign*) die "refusing dev-stack name $n" ;; *) ;; esac
 done
 
 # $STATE is deleted recursively, so only accept a directory this script made
@@ -54,7 +54,7 @@ check_state() {
     /*) ;;
     *) die "SVW_LOCAL_STATE must be an absolute path" ;;
   esac
-  case "$STATE" in "$REPO"|"$REPO"/*) die "SVW_LOCAL_STATE must be outside the repository" ;; esac
+  case "$STATE" in "$REPO"|"$REPO"/*) die "SVW_LOCAL_STATE must be outside the repository" ;; *) ;; esac
   [[ -e "$STATE" || -L "$STATE" ]] || return 0
   [[ -d "$STATE" && ! -L "$STATE" ]] || die "$STATE is not a plain directory"
   [[ -f "$STATE/$MARKER" || -z "$(ls -A "$STATE")" ]] ||
@@ -76,8 +76,9 @@ status() {
 }
 
 compose_image() {
+  local service=$1
   git -C "$REPO" show "$REF:docker-compose.yml" |
-    awk -v svc="  $1:" '$0 == svc {f=1; next} f && /^  [a-z]/ {f=0} f && $1 == "image:" {print $2; exit}'
+    awk -v svc="  $service:" '$0 == svc {f=1; next} f && /^  [a-z]/ {f=0} f && $1 == "image:" {print $2; exit}'
 }
 
 up() {
@@ -108,17 +109,21 @@ up() {
   rm -rf "$STATE"; mkdir -p "$STATE"; chmod 700 "$STATE"; cd "$STATE"
   : >"$MARKER"
   note "generating certificates and credentials in $STATE"
-  key() { openssl ecparam -name secp384r1 -genkey -noout 2>/dev/null | openssl pkcs8 -topk8 -nocrypt -out "$1.key" 2>/dev/null; }
+  key() {
+    local name=$1
+    openssl ecparam -name secp384r1 -genkey -noout 2>/dev/null | openssl pkcs8 -topk8 -nocrypt -out "$name.key" 2>/dev/null
+  }
   key ca
   openssl req -x509 -new -key ca.key -sha384 -days 7 -subj "/CN=svw-local db CA" \
     -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign" -out ca.crt 2>/dev/null
-  leaf() { # name cn ext
-    key "$1"
-    openssl req -new -key "$1.key" -subj "/CN=$2" -out "$1.csr" 2>/dev/null
-    printf '%s\n' "$3" >"$1.ext"
-    openssl x509 -req -in "$1.csr" -CA ca.crt -CAkey ca.key -CAcreateserial -sha384 -days 7 \
-      -extfile "$1.ext" -out "$1.crt" 2>/dev/null
-    rm -f "$1.csr" "$1.ext"
+  leaf() {
+    local name=$1 cn=$2 ext=$3
+    key "$name"
+    openssl req -new -key "$name.key" -subj "/CN=$cn" -out "$name.csr" 2>/dev/null
+    printf '%s\n' "$ext" >"$name.ext"
+    openssl x509 -req -in "$name.csr" -CA ca.crt -CAkey ca.key -CAcreateserial -sha384 -days 7 \
+      -extfile "$name.ext" -out "$name.crt" 2>/dev/null
+    rm -f "$name.csr" "$name.ext"
   }
   leaf server "$PG" $'subjectAltName=DNS:'"$PG"$'\nextendedKeyUsage=serverAuth'
   leaf stig_owner stig_owner 'extendedKeyUsage=clientAuth'
@@ -286,7 +291,7 @@ EOF
 # in-container socket. There is no in-app bootstrap for the first admin.
 make_admin() {
   note "logging in once as tester and granting admin"
-  python3 -I "$HERE/svw-local-login.py" "$STATE" >/dev/null || die "tester login failed"
+  (cd "$STATE" && python3 -I "$HERE/svw-local-login.py") >/dev/null || die "tester login failed"
   local n
   n=$(podman exec "$PG" psql -U postgres -d stig_viewer -qAtc \
     "UPDATE users SET role = 'admin' WHERE provider = 'oidc' AND email = 'tester@svw-local.test' RETURNING id" | grep -c . || true)
