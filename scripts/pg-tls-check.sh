@@ -235,24 +235,26 @@ check "server reloaded ssl_groups (now '$groups')" test "$groups" = secp384r1
 # only P-384 must succeed. Use the image's openssl, else the host's.
 if $ENGINE exec "$PG" sh -c 'command -v openssl' >/dev/null 2>&1; then
   s_client() { # group
+    local group="$1"
     $ENGINE exec "$PG" sh -c \
       'openssl s_client -starttls postgres -connect 127.0.0.1:5432 -tls1_3 -groups "$1" </dev/null 2>&1' \
-      _ "$1"
+      _ "$group"
   }
 else
   s_client() { # group
-    openssl s_client -starttls postgres -connect "127.0.0.1:$PORT" -tls1_3 -groups "$1" </dev/null 2>&1
+    local group="$1"
+    openssl s_client -starttls postgres -connect "127.0.0.1:$PORT" -tls1_3 -groups "$group" </dev/null 2>&1
   }
 fi
 # A completed TLS 1.3 handshake prints the negotiated cipher.
 handshakes() { # group
-  local out
-  out=$(s_client "$1" || true)
+  local group="$1" out
+  out=$(s_client "$group" || true)
   grep -q '^New, TLSv1.3, Cipher is TLS_' <<<"$out"
 }
 refuses() { # group; only a TLS handshake failure alert counts
-  local out
-  out=$(s_client "$1" || true)
+  local group="$1" out
+  out=$(s_client "$group" || true)
   grep -qi 'alert handshake failure' <<<"$out"
 }
 check "openssl client offering only P-384 connects" handshakes secp384r1
