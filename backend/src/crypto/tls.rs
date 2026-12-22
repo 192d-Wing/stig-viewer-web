@@ -6,18 +6,29 @@
 //! installs it once at startup, so every outbound TLS connection runs on the
 //! same library as the rest of `src/crypto`.
 //!
-//! Key exchange offers, strongest first: the `X25519MLKEM768` hybrid, pure
-//! `ML-KEM-1024` (the CNSA 2.0 KEM), `X25519` (non-FIPS builds only), then
-//! P-384 and P-256 for peers without a post-quantum group. `SecP384r1MLKEM1024`
-//! is not in rustls 0.23. In a `fips` build the two ML-KEM groups are pending
-//! validation and offered only when listed in `STIG_FIPS_PENDING_ALGS`
-//! ([`crate::fips::FipsPolicy`]). TLS 1.2 stays enabled for legacy peers.
+//! Key exchange offers, strongest first: the `SecP384r1MLKEM1024` hybrid, the
+//! `X25519MLKEM768` hybrid, pure `ML-KEM-1024` (the CNSA 2.0 KEM), `X25519`
+//! (non-FIPS builds only), then P-384 and P-256 for peers without a
+//! post-quantum group. In a `fips` build the three ML-KEM groups are pending
+//! validation and each is offered only when its own token is listed in
+//! `STIG_FIPS_PENDING_ALGS` ([`crate::fips::FipsPolicy`]). TLS 1.2 stays
+//! enabled for legacy peers.
+//!
+//! rustls' `fips()` reports `SecP384r1MLKEM1024` from its P-384 half only, so
+//! the FIPS self-check says nothing about ML-KEM-1024 there: the token is the
+//! only gate.
+//!
+//! rustls 0.23.49 does not class `SecP384r1MLKEM1024` as post-quantum
+//! (rustls#3525). When it is offered, the first ClientHello carries its key
+//! share and, if offered, the `X25519MLKEM768` one (about 3.1 KB together)
+//! and no classical share, so a classical-only server needs a retry.
 //!
 //! The PostgreSQL connection is the exception: sqlx builds its own provider
 //! from rustls' `aws_lc_rs::default_provider()` (sqlx-core `tls_rustls.rs`),
 //! not the group list above. In a `fips` build that provider is FIPS-filtered
 //! and [`install`] checks it ([`db_provider`]), but `STIG_FIPS_PENDING_ALGS`
-//! does not apply to it.
+//! does not apply to it. It does not offer `SecP384r1MLKEM1024`: that group is
+//! not in `default_provider()` and sqlx has no hook to supply a provider (#233).
 //!
 //! Outbound TLS only: inbound TLS is terminated by a reverse proxy.
 
@@ -34,6 +45,7 @@ type Group = &'static dyn SupportedKxGroup;
 /// Which post-quantum key-exchange groups the client offers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PqOffer {
+    pub hybrid_secp384r1_mlkem1024: bool,
     pub hybrid_x25519_mlkem768: bool,
     pub mlkem1024: bool,
 }
@@ -43,6 +55,7 @@ impl PqOffer {
     /// FIPS build is enforcing and the algorithm is not opted in.
     pub fn for_policy(policy: &FipsPolicy) -> Self {
         Self {
+            hybrid_secp384r1_mlkem1024: policy.permits(PendingAlg::SecP384r1MlKem1024),
             hybrid_x25519_mlkem768: policy.permits(PendingAlg::X25519MlKem768),
             mlkem1024: policy.permits(PendingAlg::MlKem1024),
         }
@@ -52,6 +65,9 @@ impl PqOffer {
 /// Key-exchange groups in preference order for `pq`.
 pub fn kx_groups(pq: PqOffer) -> Vec<Group> {
     let mut v: Vec<Group> = Vec::new();
+    if pq.hybrid_secp384r1_mlkem1024 {
+        v.push(kx_group::SECP384R1MLKEM1024);
+    }
     if pq.hybrid_x25519_mlkem768 {
         v.push(kx_group::X25519MLKEM768);
     }
@@ -76,8 +92,16 @@ pub fn provider(pq: PqOffer) -> CryptoProvider {
 
 /// The provider sqlx uses for the database connection. Must mirror sqlx-core
 /// 0.8.6 `src/net/tls/tls_rustls.rs:99` (`aws_lc_rs::default_provider()`).
+/// That provider has no `SecP384r1MLKEM1024`, so the database link does not
+/// offer it.
 pub fn db_provider() -> CryptoProvider {
     lc::default_provider()
+}
+
+/// Names of the key-exchange groups the database link offers when it uses TLS,
+/// in order (recorded in the `system.fips_policy` audit event).
+pub(crate) fn db_group_names() -> Vec<String> {
+    group_names(&db_provider())
 }
 
 fn group_names(p: &CryptoProvider) -> Vec<String> {
@@ -94,7 +118,8 @@ pub fn offered_group_names(policy: &FipsPolicy) -> Vec<String> {
 }
 
 /// FIPS self-check: a client configuration built on `provider` must report
-/// `fips()`.
+/// `fips()`. This does not gate `SecP384r1MLKEM1024`, whose `fips()` covers
+/// only P-384; [`PqOffer`] does.
 fn check_client_fips(provider: &CryptoProvider) -> Result<()> {
     let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(provider.clone()))
         .with_safe_default_protocol_versions()
@@ -174,13 +199,35 @@ mod tests {
     use std::time::Duration;
 
     const ALL: PqOffer = PqOffer {
+        hybrid_secp384r1_mlkem1024: true,
         hybrid_x25519_mlkem768: true,
         mlkem1024: true,
     };
     const NONE: PqOffer = PqOffer {
+        hybrid_secp384r1_mlkem1024: false,
         hybrid_x25519_mlkem768: false,
         mlkem1024: false,
     };
+
+    /// What `X25519MLKEM768,ML-KEM-1024` opts in.
+    const LEGACY: PqOffer = PqOffer {
+        hybrid_secp384r1_mlkem1024: false,
+        ..ALL
+    };
+    const NEW_ONLY: PqOffer = PqOffer {
+        hybrid_secp384r1_mlkem1024: true,
+        ..NONE
+    };
+    const ONLY_1024: PqOffer = PqOffer {
+        mlkem1024: true,
+        ..NONE
+    };
+    /// Failure message for assertions that depend on the rustls 0.23.49
+    /// key-share behaviour.
+    const RECHECK: &str = "rustls no longer behaves as pinned, most likely because it now \
+        includes the fix rustls#3525: re-check the first-flight share lists and the handshake \
+        kinds in these tests, and the text in README.md, docs/deployment.md and the \
+        crypto/tls.rs module doc";
 
     fn names(pq: PqOffer) -> Vec<String> {
         kx_groups(pq)
@@ -196,19 +243,15 @@ mod tests {
         } else {
             vec!["X25519", "secp384r1", "secp256r1"]
         };
-        let mut all = vec!["X25519MLKEM768", "MLKEM1024"];
-        all.extend(&tail);
-        assert_eq!(names(ALL), all);
-        assert_eq!(names(NONE), tail);
-        let mut only_1024 = vec!["MLKEM1024"];
-        only_1024.extend(&tail);
+        let with_tail = |head: &[&'static str]| [head, &tail].concat();
         assert_eq!(
-            names(PqOffer {
-                hybrid_x25519_mlkem768: false,
-                mlkem1024: true
-            }),
-            only_1024
+            names(ALL),
+            with_tail(&["secp384r1MLKEM1024", "X25519MLKEM768", "MLKEM1024"])
         );
+        assert_eq!(names(NONE), tail);
+        assert_eq!(names(LEGACY), with_tail(&["X25519MLKEM768", "MLKEM1024"]));
+        assert_eq!(names(NEW_ONLY), with_tail(&["secp384r1MLKEM1024"]));
+        assert_eq!(names(ONLY_1024), with_tail(&["MLKEM1024"]));
     }
 
     #[test]
@@ -228,8 +271,16 @@ mod tests {
     fn offer_follows_the_pending_list() {
         let off = FipsPolicy::from_vars(true, None).unwrap();
         assert_eq!(PqOffer::for_policy(&off), NONE);
-        let on = FipsPolicy::from_vars(true, Some("X25519MLKEM768,ML-KEM-1024")).unwrap();
+        let on = FipsPolicy::from_vars(true, Some("SecP384r1MLKEM1024,X25519MLKEM768,ML-KEM-1024"))
+            .unwrap();
         assert_eq!(PqOffer::for_policy(&on), ALL);
+        // A list from before the new token does not start offering its group.
+        let legacy = FipsPolicy::from_vars(true, Some("X25519MLKEM768,ML-KEM-1024")).unwrap();
+        assert_eq!(PqOffer::for_policy(&legacy), LEGACY);
+        let new = FipsPolicy::from_vars(true, Some("SecP384r1MLKEM1024")).unwrap();
+        assert_eq!(PqOffer::for_policy(&new), NEW_ONLY);
+        let kem = FipsPolicy::from_vars(true, Some("ML-KEM-1024")).unwrap();
+        assert_eq!(PqOffer::for_policy(&kem), ONLY_1024);
         let hybrid = FipsPolicy::from_vars(true, Some("X25519MLKEM768")).unwrap();
         assert!(PqOffer::for_policy(&hybrid).hybrid_x25519_mlkem768);
         assert!(!PqOffer::for_policy(&hybrid).mlkem1024);
@@ -266,9 +317,9 @@ mod tests {
     #[test]
     fn db_provider_groups_are_pinned() {
         let expect: &[&str] = if fips::compiled() {
-            &["secp256r1", "secp384r1", "X25519MLKEM768"]
+            &["X25519MLKEM768", "secp384r1", "secp256r1"]
         } else {
-            &["X25519", "secp256r1", "secp384r1", "X25519MLKEM768"]
+            &["X25519MLKEM768", "secp384r1", "X25519", "secp256r1"]
         };
         assert_eq!(group_names(&db_provider()), expect);
     }
@@ -302,18 +353,21 @@ mod tests {
 
     #[test]
     fn offered_group_names_follow_the_policy() {
-        let off = FipsPolicy::from_vars(true, None).unwrap();
-        let names = offered_group_names(&off);
-        let first = if fips::compiled() {
-            "secp384r1"
+        let offered =
+            |list| offered_group_names(&FipsPolicy::from_vars(true, list).unwrap()).join(",");
+        let tail = if fips::compiled() {
+            "secp384r1,secp256r1"
         } else {
-            "X25519"
+            "X25519,secp384r1,secp256r1"
         };
-        assert_eq!(names.first().map(String::as_str), Some(first));
-        let on = FipsPolicy::from_vars(true, Some("X25519MLKEM768")).unwrap();
+        assert_eq!(offered(None), tail);
         assert_eq!(
-            offered_group_names(&on).first().map(String::as_str),
-            Some("X25519MLKEM768")
+            offered(Some("X25519MLKEM768,ML-KEM-1024")),
+            format!("X25519MLKEM768,MLKEM1024,{tail}")
+        );
+        assert_eq!(
+            offered(Some("SecP384r1MLKEM1024,X25519MLKEM768,ML-KEM-1024")),
+            format!("secp384r1MLKEM1024,X25519MLKEM768,MLKEM1024,{tail}")
         );
     }
 
@@ -428,7 +482,7 @@ mod tests {
             assert_eq!(client, Ok(200));
             let (g, kind) = server.unwrap();
             assert_eq!(g.as_deref(), Some("X25519MLKEM768"));
-            assert_eq!(kind, Some(HandshakeKind::Full));
+            assert_eq!(kind, Some(HandshakeKind::Full), "{RECHECK}");
         } else {
             // FIPS build without the opt-in: no hybrid in the ClientHello.
             assert!(client.is_err());
@@ -456,20 +510,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn p384_only_server_works_after_a_retry() {
+    async fn p384_only_server_works() {
         let (client, server) = https_get(vec![kx_group::SECP384R1]).await;
         assert_eq!(client, Ok(200));
         let (g, kind) = server.unwrap();
         assert_eq!(g.as_deref(), Some("secp384r1"));
-        // The first key share is a post-quantum group when one is offered, so
-        // the server must ask for P-384; with none offered P-384 goes first.
-        let pq_first = PqOffer::for_policy(&current_policy()) != NONE;
-        let expected = if pq_first {
-            HandshakeKind::FullWithHelloRetryRequest
-        } else {
+        // A FIPS build sends a P-384 share up front unless the new group is
+        // offered (rustls#3525); non-FIPS builds never send a P-384 share first.
+        let offer = PqOffer::for_policy(&current_policy());
+        let expected = if fips::compiled() && !offer.hybrid_secp384r1_mlkem1024 {
             HandshakeKind::Full
+        } else {
+            HandshakeKind::FullWithHelloRetryRequest
         };
-        assert_eq!(kind, Some(expected));
+        assert_eq!(kind, Some(expected), "{RECHECK}");
     }
 
     #[tokio::test]
@@ -480,8 +534,216 @@ mod tests {
             assert!(server.unwrap_err().contains("NoKxGroupsInCommon"));
         } else {
             assert_eq!(client, Ok(200));
-            assert_eq!(server.unwrap().0.as_deref(), Some("X25519"));
+            let (g, kind) = server.unwrap();
+            assert_eq!(g.as_deref(), Some("X25519"));
+            assert_eq!(
+                kind,
+                Some(HandshakeKind::FullWithHelloRetryRequest),
+                "{RECHECK}"
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn secp384r1mlkem1024_only_server_negotiates_it_when_offered() {
+        let (client, server) = https_get(vec![kx_group::SECP384R1MLKEM1024]).await;
+        if PqOffer::for_policy(&current_policy()).hybrid_secp384r1_mlkem1024 {
+            assert_eq!(client, Ok(200));
+            let (g, kind) = server.unwrap();
+            assert_eq!(g.as_deref(), Some("secp384r1MLKEM1024"));
+            assert_eq!(kind, Some(HandshakeKind::Full), "{RECHECK}");
+        } else {
+            assert!(client.is_err());
+            assert!(server.unwrap_err().contains("NoKxGroupsInCommon"));
+        }
+    }
+
+    #[tokio::test]
+    async fn server_with_both_hybrids_gets_the_clients_preference() {
+        let (client, server) =
+            https_get(vec![kx_group::X25519MLKEM768, kx_group::SECP384R1MLKEM1024]).await;
+        let offer = PqOffer::for_policy(&current_policy());
+        let expected = if offer.hybrid_secp384r1_mlkem1024 {
+            "secp384r1MLKEM1024"
+        } else if offer.hybrid_x25519_mlkem768 {
+            "X25519MLKEM768"
+        } else {
+            assert!(client.is_err());
+            assert!(server.is_err());
+            return;
+        };
+        assert_eq!(client, Ok(200));
+        assert_eq!(server.unwrap().0.as_deref(), Some(expected));
+    }
+
+    /// `(group id, key length)` of each key share in the ClientHello that
+    /// starts `wire`.
+    fn key_shares(wire: &[u8]) -> Vec<(u16, usize)> {
+        let be = |b: &[u8], o: usize| u16::from_be_bytes([b[o], b[o + 1]]);
+        // Join the handshake fragments of the records.
+        let (mut hello, mut o) = (Vec::new(), 0);
+        while o < wire.len() {
+            let len = usize::from(be(wire, o + 3));
+            hello.extend_from_slice(&wire[o + 5..o + 5 + len]);
+            o += 5 + len;
+        }
+        // Handshake header, legacy version, random.
+        let mut o = 4 + 2 + 32;
+        o += 1 + usize::from(hello[o]); // session id
+        o += 2 + usize::from(be(&hello, o)); // cipher suites
+        o += 1 + usize::from(hello[o]); // compression methods
+        let end = o + 2 + usize::from(be(&hello, o));
+        o += 2;
+        let mut shares = Vec::new();
+        while o < end {
+            let (ext, len) = (be(&hello, o), usize::from(be(&hello, o + 2)));
+            if ext == 51 {
+                let mut p = o + 6;
+                while p < o + 4 + len {
+                    let key_len = usize::from(be(&hello, p + 2));
+                    shares.push((be(&hello, p), key_len));
+                    p += 4 + key_len;
+                }
+            }
+            o += 4 + len;
+        }
+        shares
+    }
+
+    /// One in-memory handshake between explicit providers, so every offer is
+    /// tested whatever `STIG_FIPS_PENDING_ALGS` says. Returns the client's
+    /// first-flight key shares and the outcome.
+    fn handshake(
+        client: CryptoProvider,
+        server_groups: Vec<Group>,
+    ) -> (Vec<(u16, usize)>, Negotiated) {
+        let (cert, key) = test_cert();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.clone()).unwrap();
+        let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(client))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let mut c =
+            rustls::ClientConnection::new(Arc::new(cfg), "localhost".try_into().unwrap()).unwrap();
+        let mut s = rustls::ServerConnection::new(server_config(server_groups, cert, key)).unwrap();
+        let mut shares = None;
+        for _ in 0..10 {
+            let mut wire = Vec::new();
+            while c.wants_write() {
+                c.write_tls(&mut wire).unwrap();
+            }
+            shares.get_or_insert_with(|| key_shares(&wire));
+            let mut r = &wire[..];
+            while !r.is_empty() {
+                s.read_tls(&mut r).unwrap();
+                if let Err(e) = s.process_new_packets() {
+                    return (shares.unwrap(), Err(format!("{e:?}")));
+                }
+            }
+            let mut wire = Vec::new();
+            while s.wants_write() {
+                s.write_tls(&mut wire).unwrap();
+            }
+            let mut r = &wire[..];
+            while !r.is_empty() {
+                c.read_tls(&mut r).unwrap();
+                c.process_new_packets().unwrap();
+            }
+            if !c.is_handshaking() && !s.is_handshaking() {
+                let g = c
+                    .negotiated_key_exchange_group()
+                    .map(|g| format!("{:?}", g.name()));
+                return (shares.unwrap(), Ok((g, c.handshake_kind())));
+            }
+        }
+        panic!("handshake did not finish");
+    }
+
+    #[test]
+    fn first_flight_key_shares_are_pinned() {
+        const NEW: (u16, usize) = (0x11ed, 1665);
+        const X25519_HYBRID: (u16, usize) = (0x11ec, 1216);
+        const MLKEM1024: (u16, usize) = (0x0202, 1568);
+        let classical = if fips::compiled() {
+            (0x0018, 97) // secp384r1
+        } else {
+            (0x001d, 32) // X25519
+        };
+        let sent = |pq| handshake(provider(pq), vec![kx_group::SECP384R1]).0;
+        assert_eq!(sent(ALL), [NEW, X25519_HYBRID], "{RECHECK}");
+        assert_eq!(sent(LEGACY), [X25519_HYBRID, classical], "{RECHECK}");
+        assert_eq!(sent(NEW_ONLY), [NEW], "{RECHECK}");
+        let without_768 = PqOffer {
+            hybrid_x25519_mlkem768: false,
+            ..ALL
+        };
+        assert_eq!(sent(without_768), [NEW, MLKEM1024], "{RECHECK}");
+    }
+
+    #[test]
+    fn legacy_offer_has_nothing_for_a_secp384r1mlkem1024_only_server() {
+        let (_, r) = handshake(provider(LEGACY), vec![kx_group::SECP384R1MLKEM1024]);
+        let e = r.unwrap_err();
+        assert!(e.contains("NoKxGroupsInCommon"), "{e}");
+    }
+
+    #[test]
+    fn p384_only_server_needs_a_retry_when_the_new_group_is_offered() {
+        let (_, r) = handshake(provider(ALL), vec![kx_group::SECP384R1]);
+        let (g, kind) = r.unwrap();
+        assert_eq!(g.as_deref(), Some("secp384r1"));
+        assert_eq!(
+            kind,
+            Some(HandshakeKind::FullWithHelloRetryRequest),
+            "{RECHECK}"
+        );
+    }
+
+    #[test]
+    fn db_provider_against_single_group_servers() {
+        let (_, r) = handshake(db_provider(), vec![kx_group::SECP384R1]);
+        let (g, kind) = r.unwrap();
+        assert_eq!(g.as_deref(), Some("secp384r1"));
+        assert_eq!(kind, Some(HandshakeKind::Full));
+        let (_, r) = handshake(db_provider(), vec![kx_group::SECP384R1MLKEM1024]);
+        let e = r.unwrap_err();
+        assert!(e.contains("NoKxGroupsInCommon"), "{e}");
+        // No share is sent for these, so each costs a retry. The last list is
+        // PostgreSQL 18's default `ssl_groups`.
+        let pg_default = if fips::compiled() {
+            "secp256r1"
+        } else {
+            "X25519"
+        };
+        let mut cases: Vec<(Vec<Group>, &str)> = vec![
+            (vec![kx_group::SECP256R1], "secp256r1"),
+            (vec![kx_group::X25519, kx_group::SECP256R1], pg_default),
+        ];
+        if !fips::compiled() {
+            cases.push((vec![kx_group::X25519], "X25519"));
+        }
+        for (server, expect) in cases {
+            let (_, r) = handshake(db_provider(), server);
+            let (g, kind) = r.unwrap();
+            assert_eq!(g.as_deref(), Some(expect));
+            assert_eq!(kind, Some(HandshakeKind::FullWithHelloRetryRequest));
+        }
+    }
+
+    #[test]
+    fn rustls_still_misclassifies_secp384r1mlkem1024() {
+        assert!(
+            !rustls::NamedGroup::secp384r1MLKEM1024.post_quantum_secure(),
+            "{RECHECK}"
+        );
+    }
+
+    #[test]
+    fn secp384r1mlkem1024_fips_flag_is_p384s() {
+        // True in a fips build although ML-KEM-1024 is pending validation.
+        assert_eq!(kx_group::SECP384R1MLKEM1024.fips(), fips::compiled());
     }
 
     /// lettre STARTTLS against a fake SMTP server: the upgrade uses the
@@ -493,19 +755,16 @@ mod tests {
 
         ensure_installed();
         let offered = PqOffer::for_policy(&current_policy());
-        let server_group: Group = if offered.hybrid_x25519_mlkem768 {
-            kx_group::X25519MLKEM768
+        let (server_group, expect): (Group, &str) = if offered.hybrid_secp384r1_mlkem1024 {
+            (kx_group::SECP384R1MLKEM1024, "secp384r1MLKEM1024")
+        } else if offered.hybrid_x25519_mlkem768 {
+            (kx_group::X25519MLKEM768, "X25519MLKEM768")
         } else {
-            kx_group::SECP384R1
-        };
-        let expect = if offered.hybrid_x25519_mlkem768 {
-            "X25519MLKEM768"
-        } else {
-            "secp384r1"
+            (kx_group::SECP384R1, "secp384r1")
         };
         // The installed provider leads with the group this test expects: the
         // P-384 fallback when no PQ group is offered (a fips build with an
-        // empty pending list), the hybrid otherwise.
+        // empty pending list), a hybrid otherwise.
         let installed = CryptoProvider::get_default().unwrap();
         assert_eq!(format!("{:?}", installed.kx_groups[0].name()), expect);
         let (cert, key) = test_cert();

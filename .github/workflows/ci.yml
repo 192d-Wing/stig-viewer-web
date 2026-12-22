@@ -225,9 +225,14 @@ jobs:
           node ../scripts/verify-bundle.mjs vector "$STIG_WRITE_TEST_VECTOR"
 
       # The TLS tests also run with the post-quantum groups opted in.
-      - name: TLS tests with the pending ML-KEM groups opted in
+      - name: TLS tests with a list that must not offer SecP384r1MLKEM1024
         env:
           STIG_FIPS_PENDING_ALGS: "X25519MLKEM768,ML-KEM-1024"
+        run: cargo test --locked --no-default-features --features fips crypto::tls
+
+      - name: TLS tests with all pending ML-KEM groups opted in
+        env:
+          STIG_FIPS_PENDING_ALGS: "SecP384r1MLKEM1024,X25519MLKEM768,ML-KEM-1024"
         run: cargo test --locked --no-default-features --features fips crypto::tls
 
       # The binary must contain the FIPS module's symbols and none of the

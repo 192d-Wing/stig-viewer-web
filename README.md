@@ -129,11 +129,14 @@ for local work. The ones you may want to change:
 - `STIG_FIPS_PENDING_ALGS` — comma-separated allow-list of post-quantum
   algorithms that are not yet FIPS-validated and may still be used in a
   `--no-default-features --features fips` build: `ML-DSA-87`, `ML-KEM-768`, `ML-KEM-1024`,
-  `X25519MLKEM768` (case-insensitive). `X25519MLKEM768` is the hybrid group for
-  the transition period; CNSA 2.0 deployments need `ML-KEM-1024`. Default
-  empty. In a build without the `fips` feature the list does not change which
-  algorithms are used (a warning is logged if set), but it is still validated
-  and an unknown token stops startup.
+  `X25519MLKEM768`, `SecP384r1MLKEM1024` (case-insensitive). `X25519MLKEM768` is
+  the hybrid group for the transition period. For CNSA 2.0 there is pure
+  `ML-KEM-1024` and the hybrid `SecP384r1MLKEM1024`, which has its own token: an
+  existing list naming `ML-KEM-1024` does not start offering it. A CNSA 2.0 site
+  leaves out `X25519MLKEM768` (see the TLS notes below). Default empty. In a
+  build without the `fips` feature the list does not change which algorithms are
+  used (a warning is logged if set), but it is still validated and an unknown
+  token stops startup.
 - `SIGNING_KEY_HEX` — 64 hex characters, the Ed25519 seed; unset means signing
   is off. `SIGNING_MLDSA87_KEY_B64` — base64 PKCS#8 ML-DSA-87 key (generate with
   `stig-viewer-backend gen-mldsa-key`); with both set, `/api/sign` bundles,
@@ -654,17 +657,33 @@ At server startup (not for `migrate`) one `system.fips_policy` audit event is
 written with the detail keys `fipsCompiled`, `fipsModeActive`, `requireFips`,
 `appCryptoInModule` (`true` only in a `fips` build whose module check passed:
 the primitives this application calls directly run in the module),
-`cryptoOutsideModule` (what still does not: `postgres-scram`), `tlsKxGroups` (the outbound TLS
-key-exchange groups offered, in order) and `pendingAlgs` (the validated
-`STIG_FIPS_PENDING_ALGS` list). A refused start has no audit row, only a
-`target: "audit"` log line; if the audit write itself fails, it is logged the
-same way and startup continues.
+`cryptoOutsideModule` (what still does not: `postgres-scram`), `tlsKxGroups`
+(the outbound TLS key-exchange groups offered, in order), `dbTlsKxGroups` (the
+groups offered, in order, if the database connection uses TLS) and `pendingAlgs`
+(the validated `STIG_FIPS_PENDING_ALGS` list). A refused start has no audit row,
+only a `target: "audit"` log line; if the audit write itself fails, it is logged
+the same way and startup continues.
 
-Outbound TLS offers `X25519MLKEM768` and `ML-KEM-1024` key exchange first, then
-`X25519` (non-FIPS builds only), P-384 and P-256. In a `fips` build the two
-ML-KEM groups are pending validation and are offered only when listed in
-`STIG_FIPS_PENDING_ALGS` (`X25519MLKEM768`, `ML-KEM-1024`); otherwise it offers
-P-384 and P-256.
+Outbound TLS offers `SecP384r1MLKEM1024`, `X25519MLKEM768` and `ML-KEM-1024`
+key exchange first, then `X25519` (non-FIPS builds only), P-384 and P-256. In a
+`fips` build the three ML-KEM groups are pending validation and each is offered
+only when its own token is listed in `STIG_FIPS_PENDING_ALGS`
+(`SecP384r1MLKEM1024`, `X25519MLKEM768`, `ML-KEM-1024`); with none listed it
+offers P-384 and P-256. The audit event shows the token `SecP384r1MLKEM1024` in
+`pendingAlgs` and rustls' name `secp384r1MLKEM1024` in `tlsKxGroups`. The
+database connection does not offer this group (#233).
+
+A CNSA 2.0 site leaves out `X25519MLKEM768`: it is not a CNSA parameter set,
+and it ranks ahead of pure `ML-KEM-1024`. List `SecP384r1MLKEM1024` alone, or
+add `ML-KEM-1024` and accept a larger first TLS message (about 3.5 KB).
+Classical P-384 and P-256 fallback remains in every case.
+
+rustls 0.23.49 has a key-share bug with `SecP384r1MLKEM1024` (rustls#3525). When
+the group is offered, the first TLS message carries no classical key share, so a
+server with only classical groups needs one extra round trip. With
+`X25519MLKEM768` also offered, that message is about 3.1 KB. Connections still
+succeed where the groups overlap. In a `fips` build, leave the token out to keep
+the group off; a build without the `fips` feature always offers it.
 
 Webhook HMAC secrets shorter than 14 bytes (112 bits) are not an approved use
 of HMAC under NIST SP 800-131A; the key length is not enforced for `all`

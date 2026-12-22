@@ -21,8 +21,9 @@
 //! `STIG_REQUIRE_FIPS` makes a non-`fips` build refuse to start. One
 //! `system.fips_policy` audit event is written at server startup.
 //!
-//! `X25519MLKEM768` is the hybrid group for the transition period; CNSA 2.0
-//! deployments need `ML-KEM-1024`.
+//! `X25519MLKEM768` is the hybrid group for the transition period. For CNSA 2.0
+//! there is pure `ML-KEM-1024` and the hybrid `SecP384r1MLKEM1024`, which has
+//! its own token: `ML-KEM-1024` does not imply it.
 
 use std::collections::BTreeSet;
 
@@ -75,6 +76,8 @@ pub enum PendingAlg {
     MlKem768,
     MlKem1024,
     X25519MlKem768,
+    // Keep last: `Ord` sets the order of the audit event's `pendingAlgs`.
+    SecP384r1MlKem1024,
 }
 
 impl PendingAlg {
@@ -83,6 +86,7 @@ impl PendingAlg {
         PendingAlg::MlKem768,
         PendingAlg::MlKem1024,
         PendingAlg::X25519MlKem768,
+        PendingAlg::SecP384r1MlKem1024,
     ];
 
     pub const fn token(self) -> &'static str {
@@ -91,6 +95,7 @@ impl PendingAlg {
             PendingAlg::MlKem768 => "ML-KEM-768",
             PendingAlg::MlKem1024 => "ML-KEM-1024",
             PendingAlg::X25519MlKem768 => "X25519MLKEM768",
+            PendingAlg::SecP384r1MlKem1024 => "SecP384r1MLKEM1024",
         }
     }
 }
@@ -219,6 +224,8 @@ impl FipsStartup {
             "cryptoOutsideModule": OUTSIDE_MODULE,
             // Outbound TLS key-exchange groups, in preference order.
             "tlsKxGroups": crypto::tls::offered_group_names(&self.policy),
+            // The database link's list; it applies only if that link uses TLS.
+            "dbTlsKxGroups": crypto::tls::db_group_names(),
             "pendingAlgs": algs,
         })
     }
@@ -376,6 +383,10 @@ mod tests {
         assert_eq!(
             p("ML-KEM-768,ml-kem-768,"),
             BTreeSet::from([PendingAlg::MlKem768])
+        );
+        assert_eq!(
+            p("secp384r1mlkem1024"),
+            BTreeSet::from([PendingAlg::SecP384r1MlKem1024])
         );
     }
 
@@ -547,7 +558,7 @@ mod tests {
             vec!["X25519"]
         };
         let tail = ["secp384r1", "secp256r1"];
-        let all_groups: Vec<&str> = ["X25519MLKEM768", "MLKEM1024"]
+        let all_groups: Vec<&str> = ["secp384r1MLKEM1024", "X25519MLKEM768", "MLKEM1024"]
             .into_iter()
             .chain(x.iter().copied())
             .chain(tail)
@@ -557,20 +568,47 @@ mod tests {
             .chain(x.iter().copied())
             .chain(tail)
             .collect();
+        let legacy: Vec<&str> = ["X25519MLKEM768", "MLKEM1024"]
+            .into_iter()
+            .chain(x.iter().copied())
+            .chain(tail)
+            .collect();
+        let db: Vec<&str> = ["X25519MLKEM768", "secp384r1"]
+            .into_iter()
+            .chain(x.iter().copied())
+            .chain(["secp256r1"])
+            .collect();
         let s = guard(false, None, None, || Ok(())).unwrap();
         assert_eq!(
             s.audit_detail(),
-            json!({"fipsCompiled": false, "fipsModeActive": false, "requireFips": false, "appCryptoInModule": false, "cryptoOutsideModule": ["postgres-scram"], "tlsKxGroups": all_groups, "pendingAlgs": []})
+            json!({"fipsCompiled": false, "fipsModeActive": false, "requireFips": false, "appCryptoInModule": false, "cryptoOutsideModule": ["postgres-scram"], "tlsKxGroups": all_groups, "dbTlsKxGroups": db, "pendingAlgs": []})
         );
         let s = guard(false, None, Some("ML-DSA-87"), || Ok(())).unwrap();
         assert_eq!(
             s.audit_detail(),
-            json!({"fipsCompiled": false, "fipsModeActive": false, "requireFips": false, "appCryptoInModule": false, "cryptoOutsideModule": ["postgres-scram"], "tlsKxGroups": all_groups, "pendingAlgs": ["ML-DSA-87"]})
+            json!({"fipsCompiled": false, "fipsModeActive": false, "requireFips": false, "appCryptoInModule": false, "cryptoOutsideModule": ["postgres-scram"], "tlsKxGroups": all_groups, "dbTlsKxGroups": db, "pendingAlgs": ["ML-DSA-87"]})
         );
         let s = guard(true, Some("1"), Some("X25519MLKEM768,ml-dsa-87"), || Ok(())).unwrap();
         assert_eq!(
             s.audit_detail(),
-            json!({"fipsCompiled": true, "fipsModeActive": true, "requireFips": true, "appCryptoInModule": cfg!(feature = "fips"), "cryptoOutsideModule": ["postgres-scram"], "tlsKxGroups": hybrid_only, "pendingAlgs": ["ML-DSA-87", "X25519MLKEM768"]})
+            json!({"fipsCompiled": true, "fipsModeActive": true, "requireFips": true, "appCryptoInModule": cfg!(feature = "fips"), "cryptoOutsideModule": ["postgres-scram"], "tlsKxGroups": hybrid_only, "dbTlsKxGroups": db, "pendingAlgs": ["ML-DSA-87", "X25519MLKEM768"]})
+        );
+        let s = guard(true, None, Some("X25519MLKEM768,ML-KEM-1024"), || Ok(())).unwrap();
+        let d = s.audit_detail();
+        assert_eq!(d["tlsKxGroups"], json!(legacy));
+        assert_eq!(d["pendingAlgs"], json!(["ML-KEM-1024", "X25519MLKEM768"]));
+        let s = guard(
+            true,
+            None,
+            Some("SecP384r1MLKEM1024,X25519MLKEM768,ML-KEM-1024"),
+            || Ok(()),
+        )
+        .unwrap();
+        let d = s.audit_detail();
+        assert_eq!(d["tlsKxGroups"], json!(all_groups));
+        assert_eq!(
+            d["pendingAlgs"],
+            json!(["ML-KEM-1024", "X25519MLKEM768", "SecP384r1MLKEM1024"])
         );
     }
 
