@@ -321,7 +321,7 @@ jobs:
           node-version: 24
 
       - name: Shellcheck dev scripts
-        run: shellcheck backend/scripts/dev-entrypoint.sh scripts/verify-split-role-upgrade.sh
+        run: shellcheck backend/scripts/dev-entrypoint.sh scripts/verify-split-role-upgrade.sh scripts/svw-local.sh
 
       - name: Dev entrypoint tests
         run: npm run test:scripts
