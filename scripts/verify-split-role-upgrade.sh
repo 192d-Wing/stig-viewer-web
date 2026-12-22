@@ -2,7 +2,8 @@
 # Verify the split-role stack (#84) on a fresh volume and on a pre-#84 volume
 # upgraded to HEAD, plus the dev backend's SIGTERM drain (#147). Manual, not CI.
 # Uses a throwaway compose project on non-default ports; never touches the dev
-# stack. Prints a plain-text summary suitable for pasting into #84.
+# stack. The upgrade phase writes audit records on the old revision and checks that
+# they come through unchanged. Prints a plain-text summary suitable for pasting into #84.
 #
 #   SVW_PROJECT (svw-verify)  SVW_BACKEND_PORT (18080)  SVW_FRONTEND_PORT (15173)
 #   SVW_KEYCLOAK_PORT (18081) SVW_POSTGRES_PORT (15433) SVW_OLD_REV (5cb96e6^)
@@ -164,7 +165,7 @@ stop_check() { # label
   elapsed=$(( $(date +%s) - start ))
   code=$($ENGINE inspect -f '{{.State.ExitCode}}' "$cid" 2>/dev/null || echo "?")
   STOP_SECONDS="$elapsed"
-  if compose logs backend 2>&1 | grep -q 'Shutting down'; then
+  if compose logs backend 2>&1 | grep 'Shutting down' >/dev/null; then
     note "PASS $label stop: backend logged 'Shutting down'"
   else
     note "FAIL $label stop: no 'Shutting down' in backend logs"; failures=$((failures + 1))
@@ -187,6 +188,35 @@ post_checks() { # label dir-of-HEAD
   check "$label #205 audit_policy and audit_restore_log owned by stig" \
     assert_eq "$(psql_q "SELECT count(*) FROM pg_tables WHERE tablename IN ('audit_policy','audit_restore_log') AND tableowner='stig'")" 2
   check "$label audit_events owned by stig" assert_eq "$(psql_q "SELECT tableowner FROM pg_tables WHERE tablename='audit_events'")" stig
+}
+
+api_probe() { # method path json-body; prints the response's id, fails on any HTTP error
+  local method="$1" path="$2" body="$3"
+  curl -sSf -X "$method" -H 'X-User-Id: upgrade-probe' -H 'Content-Type: application/json' \
+    -d "$body" "http://localhost:$BE$path" | node -p 'JSON.parse(fs.readFileSync(0, "utf8")).id ?? ""'
+}
+
+# Write at least one row to each audit table through the running backend:
+# applying a STIG records an audit_events row, changing a rule a rule_audit row.
+seed_audit() {
+  local asset checklist rule
+  asset=$(api_probe POST /api/assets '{"name":"upgrade-probe"}') || return 1
+  checklist=$(api_probe POST "/api/assets/$asset/checklists" '{"stigId":"edge"}') || return 1
+  rule=$(curl -sSf -H 'X-User-Id: upgrade-probe' "http://localhost:$BE/api/checklists/$checklist" |
+    node -p 'encodeURIComponent(JSON.parse(fs.readFileSync(0, "utf8")).rules[0].id)') || return 1
+  api_probe PATCH "/api/checklists/$checklist/rules/$rule" '{"status":"open","comments":"upgrade-probe"}' >/dev/null
+}
+
+audit_columns() { # table
+  local table="$1"
+  psql_q "SELECT string_agg(quote_ident(column_name), ',' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_schema='public' AND table_name='$table'"
+}
+
+# Row count and content hash of the rows up to max-id. Naming the columns lets a
+# migration add new ones, while a lost, changed or dropped value alters the result.
+audit_fingerprint() { # table columns max-id
+  local table="$1" columns="$2" max_id="$3"
+  psql_q "SELECT count(*) || ':' || md5(COALESCE(string_agg(ROW($columns)::text, '|' ORDER BY id), '')) FROM $table WHERE id <= $max_id"
 }
 
 # --- phases -----------------------------------------------------------------
@@ -238,11 +268,19 @@ phase_upgrade() {
   wait_http "http://localhost:$BE/api/health" 1800
   curl -sf -H 'X-User-Id: upgrade-probe' "http://localhost:$BE/api/users/me" >/dev/null ||
     die "could not seed the upgrade-probe user"
+  seed_audit || die "could not seed audit records on the old revision"
   check "upgrade pre-state: no stig_app role" assert_eq "$(psql_q "SELECT count(*) FROM pg_roles WHERE rolname='stig_app'")" 0
   check "upgrade pre-state: migration version 43" assert_eq "$(psql_q "SELECT max(version) FROM _sqlx_migrations")" 43
-  local users_pre audit_pre
+  local users_pre i t
+  local audit_tables=(audit_events rule_audit) audit_cols=() audit_max=() audit_pre=()
   users_pre=$(psql_q "SELECT count(*) FROM users")
-  audit_pre=$(psql_q "SELECT count(*) FROM audit_events")
+  for i in 0 1; do
+    t=${audit_tables[$i]}
+    audit_max[i]=$(psql_q "SELECT COALESCE(max(id), 0) FROM $t")
+    [[ "${audit_max[$i]}" -gt 0 ]] || die "the old revision wrote no $t rows; nothing to verify"
+    audit_cols[i]=$(audit_columns "$t")
+    audit_pre[i]=$(audit_fingerprint "$t" "${audit_cols[$i]}" "${audit_max[$i]}")
+  done
   compose_in "$old" down
   prebuild
   compose up -d --build postgres keycloak db-roles backend
@@ -251,8 +289,12 @@ phase_upgrade() {
   wait_http "http://localhost:$FE/" 1800
   post_checks "upgrade" "$repo"
   check "upgrade users survived ($users_pre before)" test "$(psql_q "SELECT count(*) FROM users WHERE provider='test' AND sub='upgrade-probe'")" -ge 1
-  check "upgrade audit_events kept (>= $audit_pre)" test "$(psql_q "SELECT count(*) FROM audit_events")" -ge "$audit_pre"
-  if compose logs backend 2>&1 | grep -q 'migrate failed'; then
+  for i in 0 1; do
+    t=${audit_tables[$i]}
+    check "upgrade $t rows kept unchanged (${audit_pre[$i]%%:*} before)" \
+      assert_eq "$(audit_fingerprint "$t" "${audit_cols[$i]}" "${audit_max[$i]}")" "${audit_pre[$i]}"
+  done
+  if compose logs backend 2>&1 | grep 'migrate failed' >/dev/null; then
     note "FAIL upgrade backend logs contain 'migrate failed'"; failures=$((failures + 1))
   else
     note "PASS upgrade backend logs: no 'migrate failed'"
