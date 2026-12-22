@@ -55,8 +55,9 @@ x509-parser        = "0.16"
 aws-lc-rs          = { version = "1.19", default-features = false, features = ["alloc"] }
 # TLS for reqwest and lettre runs on the same AWS-LC provider (#215). The
 # provider itself is built in src/crypto/tls.rs; `aws_lc_rs` / `fips` come from
-# the `non-fips` / `fips` features above.
-rustls             = { version = "0.23", default-features = false, features = ["std", "tls12", "logging"] }
+# the `non-fips` / `fips` features above. 0.23.49 is the first version probed
+# here with SECP384R1MLKEM1024 (#233).
+rustls             = { version = "0.23.49", default-features = false, features = ["std", "tls12", "logging"] }
 
 [dev-dependencies]
 # Paused clocks for the request-body deadline tests.

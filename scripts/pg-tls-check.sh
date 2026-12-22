@@ -3,7 +3,8 @@
 # Postgres that accepts only `hostssl ... cert` logins for roles without
 # passwords, runs the real `stig-viewer-backend migrate` against it with
 # sslmode=verify-full and per-role client certificates, then the `pg_tls`
-# integration tests. Never touches the dev stack. Prints PASS/FAIL lines and
+# integration tests. It then restricts the server to ssl_groups=secp384r1 and
+# connects again (#233). Never touches the dev stack. Prints PASS/FAIL lines and
 # exits non-zero on any failure.
 #
 #   ENGINE (podman)  CRYPTO (non-fips|fips)  SVW_PGTLS_PORT (25432)
@@ -217,6 +218,55 @@ check "server log: stig_app authenticated by certificate" \
   grep -q 'identity="CN=stig_app" method=cert' <<<"$logs"
 check "server log: no password authentication" \
   bash -c '! grep -q "method=scram" <<<"$1"' _ "$logs"
+
+# --- P-384-only server (#233) ------------------------------------------------
+note "restricting the server to ssl_groups=secp384r1"
+psql_root -d stig_viewer -c "ALTER SYSTEM SET ssl_groups = 'secp384r1'" >/dev/null
+psql_root -d stig_viewer -c 'SELECT pg_reload_conf()' >/dev/null
+groups=
+for _ in $(seq 1 30); do
+  groups=$(psql_root -d stig_viewer -c 'SHOW ssl_groups')
+  [[ "$groups" == secp384r1 ]] && break
+  sleep 1
+done
+check "server reloaded ssl_groups (now '$groups')" test "$groups" = secp384r1
+
+# Non-vacuity: an OpenSSL client offering only P-256 must fail and one offering
+# only P-384 must succeed. Use the image's openssl, else the host's.
+if $ENGINE exec "$PG" sh -c 'command -v openssl' >/dev/null 2>&1; then
+  s_client() { # group
+    local group="$1"
+    $ENGINE exec "$PG" sh -c \
+      'openssl s_client -starttls postgres -connect 127.0.0.1:5432 -tls1_3 -groups "$1" </dev/null 2>&1' \
+      _ "$group"
+  }
+else
+  s_client() { # group
+    local group="$1"
+    openssl s_client -starttls postgres -connect "127.0.0.1:$PORT" -tls1_3 -groups "$group" </dev/null 2>&1
+  }
+fi
+# A completed TLS 1.3 handshake prints the negotiated cipher.
+handshakes() { # group
+  local group="$1" out
+  out=$(s_client "$group" || true)
+  grep -q '^New, TLSv1.3, Cipher is TLS_' <<<"$out"
+}
+refuses() { # group; only a TLS handshake failure alert counts
+  local group="$1" out
+  out=$(s_client "$group" || true)
+  grep -qi 'alert handshake failure' <<<"$out"
+}
+check "openssl client offering only P-384 connects" handshakes secp384r1
+check "openssl client offering only P-256 is refused" refuses prime256v1
+
+rc=0
+(cd "$repo/backend" && STIG_PG_TLS_REQUIRED=1 STIG_PG_TLS_TEST_DIR="$dir" STIG_PG_TLS_TEST_PORT="$PORT" \
+  cargo test --locked ${features[@]+"${features[@]}"} pg_tls_connects_with_client_certificate -- --nocapture) \
+  2>&1 | tee "$dir/pg_tls_p384.out" || rc=${PIPESTATUS[0]}
+check "backend connects to a P-384-only server" test "$rc" -eq 0
+ran=$(grep -c '^test db::tests::pg_tls::pg_tls_connects_with_client_certificate.* ok$' "$dir/pg_tls_p384.out" || true)
+check "the P-384-only connection test ran (saw $ran)" test "$ran" -eq 1
 
 if [[ "$failures" -ne 0 ]]; then
   note "FAIL: $failures check(s) failed"

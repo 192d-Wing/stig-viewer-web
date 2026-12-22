@@ -31,11 +31,18 @@ below are generic, use `podman`, and use placeholders only.
   SCRAM (only if the server asks for a password) stays outside the module;
   use client-certificate authentication over the backend's own database TLS
   (see "Database TLS and client-certificate auth" below). A FIPS build offers only classical
-  (P-384, P-256) outbound TLS key exchange unless
-  `STIG_FIPS_PENDING_ALGS=X25519MLKEM768,ML-KEM-1024` is set; set it to get
-  the hybrid and `ML-KEM-1024` groups (pending validation). The in-module algorithms
-  are classical; under CNSA 2.0 the IdP signing key should be RSA of at least
-  3072 bits. See the README FIPS notes.
+  (P-384, P-256) outbound TLS key exchange unless post-quantum groups are
+  listed, for example
+  `STIG_FIPS_PENDING_ALGS=SecP384r1MLKEM1024,X25519MLKEM768,ML-KEM-1024` (both
+  hybrids and `ML-KEM-1024`, pending validation). A CNSA 2.0 site leaves out
+  `X25519MLKEM768`, which is not a CNSA parameter set and ranks ahead of pure
+  `ML-KEM-1024`: list `SecP384r1MLKEM1024` alone, or add `ML-KEM-1024` and
+  accept a larger first TLS message (about 3.5 KB). Classical P-384 and
+  P-256 fallback remains in every case. For `SecP384r1MLKEM1024` the FIPS
+  self-check passing reflects P-384 only, so the token is the only gate. In the
+  pinned rustls it also adds a round trip to classical-only servers (see the
+  README). The in-module algorithms are classical; under CNSA 2.0 the IdP
+  signing key should be RSA of at least 3072 bits. See the README FIPS notes.
 
 ## 2. Database roles and migrations
 
@@ -124,20 +131,31 @@ DATABASE_MIGRATION_URL=postgres://stig_owner@db.example.mil/stig_viewer?sslmode=
   master secret, fails to connect from a FIPS build.
 - FIPS and CNSA: sqlx builds its own provider (`aws_lc_rs::default_provider()`),
   so `STIG_FIPS_PENDING_ALGS` and the outbound group list do not apply to the
-  database connection. A FIPS build offers `secp256r1`, `secp384r1`,
-  `X25519MLKEM768` in that order, with AES-128-GCM and TLS 1.2 still enabled,
-  and refuses to start if that provider is not FIPS. The client cannot enforce
-  CNSA parameters, so pin them on the server (PostgreSQL 18):
+  database connection. A FIPS build offers `X25519MLKEM768`, `secp384r1`,
+  `secp256r1` in that order, with AES-128-GCM and TLS 1.2 still enabled, and
+  refuses to start if that provider is not FIPS. The client cannot enforce CNSA
+  parameters, so pin them on the server (PostgreSQL 18):
   `ssl_min_protocol_version=TLSv1.3`, `ssl_groups=secp384r1`,
   `ssl_tls13_ciphers=TLS_AES_256_GCM_SHA384`.
+- `ssl_groups` trade-off: `secp384r1` alone is the CNSA-size classical choice
+  and has no quantum resistance. `X25519MLKEM768:secp384r1` (server OpenSSL 3.5
+  or later) keeps the hybrid, at a non-CNSA parameter set. A CNSA 2.0 hybrid on
+  this link needs the TLS proxy below until sqlx can be given a provider.
+- First message: the client sends `X25519MLKEM768` and `secp384r1` key shares
+  in both builds (rustls 0.23.46 sent a classical share first). A server that
+  accepts neither, such as PostgreSQL 18 with its default
+  `ssl_groups=X25519:prime256v1`, asks for a retry: each new TLS connection
+  costs one extra round trip (the pool holds at most 5). Connections still
+  succeed. Include `secp384r1` in the server's `ssl_groups` to avoid it.
 - Post-quantum: the `X25519MLKEM768` hybrid is negotiated only if the
   server's OpenSSL supports it (3.5 or later); otherwise the link falls back
   to classical ECDHE. In a FIPS build the database link offers
-  `X25519MLKEM768` regardless of `STIG_FIPS_PENDING_ALGS`, unlike outbound
-  HTTP, because sqlx uses rustls' default provider. The database group list
-  follows sqlx/rustls `default_provider()`, so `SecP384r1MLKEM1024` waits on
-  rustls (#220 item 2); the pinned-groups test flags the change when it
-  happens.
+  `X25519MLKEM768` (pending validation) regardless of `STIG_FIPS_PENDING_ALGS`,
+  unlike outbound HTTP, because sqlx uses rustls' default provider; rustls
+  0.23.49 moves it from last to first in that list. It also has
+  `SecP384r1MLKEM1024`, but not in `default_provider()`, and sqlx 0.8/0.9 has
+  no way to supply another provider, so the database link does not offer it
+  (#233). The pinned-groups test flags a change to that list.
 - When the TLS parameters must be controlled on the client side, terminate
   TLS in a proxy you configure instead.
 - `scripts/pg-tls-check.sh` (`task test:db-tls`) exercises all of this
@@ -312,7 +330,9 @@ DATABASE_MIGRATION_URL=postgres://stig_owner@db.example.mil/stig_viewer?sslmode=
   exchange group: `X25519MLKEM768`, or `SecP384r1MLKEM1024` for CNSA 2.0
   profiles. Do not pin classical-only groups (for example `X25519` or
   `secp256r1` alone): that blocks the hybrid groups and leaves traffic open to
-  harvest-now-decrypt-later capture. See #66.
+  harvest-now-decrypt-later capture. See #66. The backend's own outbound client
+  offers `SecP384r1MLKEM1024` to a server that supports it (in a `fips` build
+  only when listed in `STIG_FIPS_PENDING_ALGS`).
 - Buffer request bodies at the proxy. That removes the slow request-body vector
   that `DeadlineBody` (`backend/src/api/admission.rs`) guards against; without
   buffering, the `ADMISSION_BODY_*` deadlines are the only control.
