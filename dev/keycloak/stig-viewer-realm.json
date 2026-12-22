@@ -17,7 +17,8 @@
       "publicClient": false,
       "secret": "dev-only-not-a-real-secret",
       "redirectUris": [
-        "http://localhost:8080/auth/callback"
+        "http://localhost:8080/auth/callback",
+        "http://localhost:18080/auth/callback"
       ],
       "webOrigins": [
         "http://localhost:5173"
