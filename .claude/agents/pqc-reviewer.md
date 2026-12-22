@@ -55,7 +55,7 @@ What to assess:
   or would prevent enabling a hybrid group later.
 
 Existing classical cryptography that the diff does not touch is not a finding
-against this change; list it under `BACKLOG` at most once, briefly.
+against this change; list it under `BACKLOG` at most once, briefly. The orchestrator files these as GitHub issues.
 
 Output exactly:
 
